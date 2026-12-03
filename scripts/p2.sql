@@ -5,14 +5,26 @@ USE data_warehouse_ecommerce;
 -- Menampilkan total gross sales, net sales, profit dalam juta (M),
 -- serta rata-rata persentase profit margin untuk pesanan berstatus Completed.
 -- ============================================================================
+WITH matrics_kpi AS(
+    SELECT 
+    	SUM(CASE WHEN order_status = 'Completed' THEN net_sales ELSE 0 END) AS total_revenue,
+    	SUM(CASE WHEN order_status = 'Completed' THEN profit ELSE 0 END) AS total_net_profit,
+    	AVG(CASE WHEN order_status = 'Completed' THEN profit_margin_percentage ELSE 0 END) AS avg_net_profit_margin,
+    	COUNT(DISTINCT order_id) AS total_orders,
+		COUNT(DISTINCT CASE WHEN order_status = 'Completed' THEN order_id END) AS completed_orders,
+        COUNT(DISTINCT CASE WHEN order_status = 'Returned'  THEN order_id END) AS returned_orders
+    FROM fact_orders
+)
 SELECT
-    CONCAT(ROUND(SUM(gross_sales) / 1000000, 2), 'M') AS total_gross_sales,
-    CONCAT(ROUND(SUM(net_sales) / 1000000, 2), 'M')   AS total_net_sales,
-    CONCAT(ROUND(SUM(profit) / 1000000, 2), 'M')      AS total_profit,
-    ROUND(AVG(profit_margin_percentage), 2)           AS avg_profit_margin_percentage
-FROM fact_orders
-WHERE order_status = 'Completed';
-
+    CONCAT(ROUND(total_revenue/1000000,2), 'M') AS total_revenue,
+    CONCAT(ROUND(total_net_profit/1000000,2), 'M') AS total_net_profit,
+    CONCAT(ROUND(avg_net_profit_margin,2), '%') AS avg_net_profit_margin,
+    total_orders,
+    completed_orders,
+    ROUND(total_revenue/NULLIF(completed_orders, 0),2) AS avg_order_value,
+    CONCAT(ROUND((completed_orders / NULLIF(total_orders, 0)) * 100, 2), '%') AS order_fulfillment_rate,
+    CONCAT(ROUND((returned_orders / NULLIF(total_orders, 0)) * 100, 2), '%')  AS return_rate
+FROM matrics_kpi;
 
 -- ============================================================================
 -- 2. Pertumbuhan Tahunan Gross Sales (Yearly Gross Sales & YoY Growth)
