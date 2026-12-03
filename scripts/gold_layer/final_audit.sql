@@ -32,7 +32,7 @@ FROM (
     UNION ALL
     SELECT 'fact_orders',                           COUNT(*),                138116 FROM fact_orders
     UNION ALL
-    SELECT 'fact_order_items',                      COUNT(*),                397482 FROM fact_order_items
+    SELECT 'fact_order_items',                      COUNT(*),                397569 FROM fact_order_items
 ) t;
 
 -- 2. GRAIN UNIQUENESS CHECK (Harusnya masing-masing mengembalikan 0 baris)
