@@ -133,3 +133,64 @@ ORDER BY sales_year ASC, sales_quarter ASC;
 -- ----------------------------------------------------------------------------
 -- Query 1C — Growth-Dragging Categories (2021 vs. 2025 Comparison)
 -- ----------------------------------------------------------------------------
+WITH category_pivot AS (
+    SELECT
+        dp.product_category AS category_name,
+        SUM(CASE
+                WHEN dd.year_num = 2021 THEN foi.net_sales
+                ELSE 0
+            END) AS revenue_2021,
+        SUM(CASE
+                WHEN dd.year_num = 2025 THEN foi.net_sales
+                ELSE 0
+            END) AS revenue_2025,
+        SUM(CASE
+                WHEN dd.year_num = 2021 THEN foi.profit
+                ELSE 0
+            END) AS profit_2021,
+        SUM(CASE
+                WHEN dd.year_num = 2025 THEN foi.profit
+                ELSE 0
+            END) AS profit_2025
+    FROM fact_order_items foi
+    INNER JOIN fact_orders fo
+        ON fo.order_id = foi.order_id
+    INNER JOIN dim_date dd
+        ON dd.date_key = fo.date_key
+    INNER JOIN dim_erp_product_info dp
+        ON dp.product_key = foi.product_key
+    WHERE fo.order_status = 'Completed'
+      AND dd.year_num IN (2021, 2025)
+    GROUP BY dp.product_category
+),
+category_growth AS (
+    SELECT
+        category_name,
+        revenue_2021,
+        revenue_2025,
+        ROUND(revenue_2025 - revenue_2021, 2) AS revenue_change,
+        ROUND(
+            (revenue_2025 - revenue_2021) / NULLIF(revenue_2021, 0) * 100.0,
+            2
+        ) AS revenue_growth_pct,
+        profit_2021,
+        profit_2025,
+        ROUND(profit_2025 - profit_2021, 2) AS profit_change,
+        ROUND(
+            (profit_2025 - profit_2021) / NULLIF(profit_2021, 0) * 100.0,
+            2
+        ) AS profit_growth_pct
+    FROM category_pivot
+)
+SELECT
+    category_name,
+    CONCAT(ROUND(revenue_2021 / 1000000.0, 2), 'M')   AS revenue_2021,
+    CONCAT(ROUND(revenue_2025 / 1000000.0, 2), 'M')   AS revenue_2025,
+    CONCAT(ROUND(revenue_change / 1000000.0, 2), 'M') AS revenue_change,
+    CONCAT(revenue_growth_pct, '%')                   AS revenue_growth_pct,
+    CONCAT(ROUND(profit_2021 / 1000000.0, 2), 'M')    AS profit_2021,
+    CONCAT(ROUND(profit_2025 / 1000000.0, 2), 'M')    AS profit_2025,
+    CONCAT(ROUND(profit_change / 1000000.0, 2), 'M')  AS profit_change,
+    CONCAT(profit_growth_pct, '%')                    AS profit_growth_pct
+FROM category_growth
+ORDER BY revenue_growth_pct ASC, profit_growth_pct ASC;
