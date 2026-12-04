@@ -1,1 +1,1 @@
-
+ -- pertanyaan Bagaimana tren pertumbuhan Realized Revenue dan Net Profit secara YoY dan QoQ (2021-2025), serta kategori produk mana yang menjadi penahan pertumbuhan?
