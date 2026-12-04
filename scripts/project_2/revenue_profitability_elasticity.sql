@@ -80,6 +80,10 @@ WITH quarterly_performance AS (
     SELECT
         dd.year_num    AS sales_year,
         dd.quarter_num AS sales_quarter,
+    	COUNT(CASE
+              	WHEN fo.order_status = 'Completed' THEN order_id
+              	ELSE 0
+              END) AS completed_orders,
         SUM(CASE 
                 WHEN fo.order_status = 'Completed' THEN fo.net_sales 
                 ELSE 0 
@@ -99,6 +103,7 @@ qoq_growth_pct AS (
     SELECT
         sales_year,
         sales_quarter,
+    	completed_orders,
         CONCAT(sales_year, '-Q', sales_quarter) AS period_label,
         raw_revenue AS realized_revenue,
         ROUND(
@@ -117,6 +122,7 @@ qoq_growth_pct AS (
 -- Langkah 3: Tampilkan urutan kronologis kuartal dengan format ringkas
 SELECT
     period_label,
+    completed_orders,
     CONCAT(ROUND(realized_revenue / 1000000.0, 2), 'M') AS realized_revenue,
     CONCAT(qoq_revenue_pct, '%')                        AS qoq_revenue,
     CONCAT(ROUND(net_profit / 1000000.0, 2), 'M')       AS net_profit,
