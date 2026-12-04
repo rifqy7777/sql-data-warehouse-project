@@ -21,7 +21,11 @@
 WITH yearly_performance AS (
     -- Langkah 1: Agregasi pendapatan & laba bersih per tahun untuk order Completed
     SELECT
-        dd.year_num AS sales_year,
+        dd.year_num AS order_year,
+    	COUNT(CASE
+              	WHEN fo.order_status = 'Completed' THEN order_id
+              	ELSE 0
+              END) AS completed_orders,
         SUM(CASE 
                 WHEN fo.order_status = 'Completed' THEN fo.net_sales 
                 ELSE 0 
@@ -39,30 +43,34 @@ WITH yearly_performance AS (
 yoy_growth_pct AS (
     -- Langkah 2: Hitung persentase pertumbuhan YoY menggunakan LAG() tahun sebelumnya
     SELECT
-        sales_year,
+        order_year,
+    	completed_orders,
         raw_revenue AS realized_revenue,
         ROUND(
-            (raw_revenue - LAG(raw_revenue) OVER (ORDER BY sales_year))
-            / NULLIF(LAG(raw_revenue) OVER (ORDER BY sales_year), 0) * 100.0, 
+            (raw_revenue - LAG(raw_revenue) OVER (ORDER BY order_year))
+            / NULLIF(LAG(raw_revenue) OVER (ORDER BY order_year), 0) * 100.0, 
             2
         ) AS yoy_revenue_pct,
         raw_net_profit AS net_profit,
         ROUND(
-            (raw_net_profit - LAG(raw_net_profit) OVER (ORDER BY sales_year))
-            / NULLIF(LAG(raw_net_profit) OVER (ORDER BY sales_year), 0) * 100.0, 
+            (raw_net_profit - LAG(raw_net_profit) OVER (ORDER BY order_year))
+            / NULLIF(LAG(raw_net_profit) OVER (ORDER BY order_year), 0) * 100.0, 
             2
-        ) AS yoy_net_profit_pct
+        ) AS yoy_net_profit_pct,
+    ROUND(raw_net_profit/raw_revenue* 100, 2) AS net_margin_pct
     FROM yearly_performance
 )
 -- Langkah 3: Format tampilan akhir dalam satuan jutaan (M) dan persentase (%)
 SELECT
-    sales_year,
+    order_year,
+    completed_orders,
     CONCAT(ROUND(realized_revenue / 1000000.0, 2), 'M') AS realized_revenue,
     CONCAT(yoy_revenue_pct, '%')                        AS yoy_revenue,
     CONCAT(ROUND(net_profit / 1000000.0, 2), 'M')       AS net_profit,
-    CONCAT(yoy_net_profit_pct, '%')                     AS yoy_net_profit
+    CONCAT(yoy_net_profit_pct, '%')                     AS yoy_net_profit,
+    CONCAT(net_margin_pct, '%')							AS net_margin_pct
 FROM yoy_growth_pct
-ORDER BY sales_year ASC;
+ORDER BY order_year ASC;
 
 -- ----------------------------------------------------------------------------
 -- Query 1B — Quarterly Trend & QoQ Growth (2021 Q1 – 2025 Q4)
