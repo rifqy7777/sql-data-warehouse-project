@@ -184,13 +184,13 @@ category_growth AS (
 )
 SELECT
     category_name,
-    CONCAT(ROUND(revenue_2021 / 1000000.0, 2), 'M')   AS revenue_2021,
-    CONCAT(ROUND(revenue_2025 / 1000000.0, 2), 'M')   AS revenue_2025,
-    CONCAT(ROUND(revenue_change / 1000000.0, 2), 'M') AS revenue_change,
-    CONCAT(revenue_growth_pct, '%')                   AS revenue_growth_pct,
-    CONCAT(ROUND(profit_2021 / 1000000.0, 2), 'M')    AS profit_2021,
-    CONCAT(ROUND(profit_2025 / 1000000.0, 2), 'M')    AS profit_2025,
-    CONCAT(ROUND(profit_change / 1000000.0, 2), 'M')  AS profit_change,
-    CONCAT(profit_growth_pct, '%')                    AS profit_growth_pct
+    ROUND(revenue_2021 / 1000000.0, 2)   AS revenue_2021,
+    ROUND(revenue_2025 / 1000000.0, 2)   AS revenue_2025,
+    ROUND(revenue_change / 1000000.0, 2) AS revenue_change,
+    revenue_growth_pct,
+    ROUND(profit_2021 / 1000000.0, 2) AS profit_2021,
+    ROUND(profit_2025 / 1000000.0, 2) AS profit_2025,
+    ROUND(profit_change / 1000000.0, 2) AS profit_change,
+    profit_growth_pct
 FROM category_growth
 ORDER BY revenue_growth_pct ASC, profit_growth_pct ASC;
