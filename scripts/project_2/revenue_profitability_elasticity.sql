@@ -21,30 +21,22 @@
 WITH yearly_performance AS (
     -- Langkah 1: Agregasi pendapatan & laba bersih per tahun untuk order Completed
     SELECT
-        dd.year_num AS order_year,
-    	COUNT(CASE
-              	WHEN fo.order_status = 'Completed' THEN order_id
-              	ELSE 0
-              END) AS completed_orders,
-        SUM(CASE 
-                WHEN fo.order_status = 'Completed' THEN fo.net_sales 
-                ELSE 0 
-            END) AS raw_revenue,
-        SUM(CASE 
-                WHEN fo.order_status = 'Completed' THEN fo.profit 
-                ELSE 0 
-            END) AS raw_net_profit
+        dd.year_num   AS order_year,
+        COUNT(*)      AS completed_orders,
+        SUM(fo.net_sales) AS raw_revenue,
+        SUM(fo.profit)    AS raw_net_profit
     FROM fact_orders fo
     INNER JOIN dim_date dd
         ON dd.date_key = fo.date_key
-    WHERE dd.year_num BETWEEN 2021 AND 2025
+    WHERE fo.order_status = 'Completed'
+      AND dd.year_num BETWEEN 2021 AND 2025
     GROUP BY dd.year_num
 ),
 yoy_growth_pct AS (
     -- Langkah 2: Hitung persentase pertumbuhan YoY menggunakan LAG() tahun sebelumnya
     SELECT
         order_year,
-    	completed_orders,
+        completed_orders,
         raw_revenue AS realized_revenue,
         ROUND(
             (raw_revenue - LAG(raw_revenue) OVER (ORDER BY order_year))
@@ -57,7 +49,10 @@ yoy_growth_pct AS (
             / NULLIF(LAG(raw_net_profit) OVER (ORDER BY order_year), 0) * 100.0, 
             2
         ) AS yoy_net_profit_pct,
-    ROUND(raw_net_profit/raw_revenue* 100, 2) AS net_margin_pct
+        ROUND(
+            raw_net_profit / NULLIF(raw_revenue, 0) * 100.0, 
+            2
+        ) AS net_margin_pct
     FROM yearly_performance
 )
 -- Langkah 3: Format tampilan akhir dalam satuan jutaan (M) dan persentase (%)
@@ -68,7 +63,7 @@ SELECT
     CONCAT(yoy_revenue_pct, '%')                        AS yoy_revenue,
     CONCAT(ROUND(net_profit / 1000000.0, 2), 'M')       AS net_profit,
     CONCAT(yoy_net_profit_pct, '%')                     AS yoy_net_profit,
-    CONCAT(net_margin_pct, '%')							AS net_margin_pct
+    CONCAT(net_margin_pct, '%')                         AS net_margin_pct
 FROM yoy_growth_pct
 ORDER BY order_year ASC;
 
@@ -80,22 +75,14 @@ WITH quarterly_performance AS (
     SELECT
         dd.year_num    AS sales_year,
         dd.quarter_num AS sales_quarter,
-    	COUNT(CASE
-              	WHEN fo.order_status = 'Completed' THEN order_id
-              	ELSE 0
-              END) AS completed_orders,
-        SUM(CASE 
-                WHEN fo.order_status = 'Completed' THEN fo.net_sales 
-                ELSE 0 
-            END) AS raw_revenue,
-        SUM(CASE 
-                WHEN fo.order_status = 'Completed' THEN fo.profit 
-                ELSE 0 
-            END) AS raw_net_profit
+        COUNT(*)       AS completed_orders,
+        SUM(fo.net_sales) AS raw_revenue,
+        SUM(fo.profit)    AS raw_net_profit
     FROM fact_orders fo
     INNER JOIN dim_date dd
         ON dd.date_key = fo.date_key
-    WHERE dd.year_num BETWEEN 2021 AND 2025
+    WHERE fo.order_status = 'Completed'
+      AND dd.year_num BETWEEN 2021 AND 2025
     GROUP BY dd.year_num, dd.quarter_num
 ),
 qoq_growth_pct AS (
@@ -103,7 +90,7 @@ qoq_growth_pct AS (
     SELECT
         sales_year,
         sales_quarter,
-    	completed_orders,
+        completed_orders,
         CONCAT(sales_year, '-Q', sales_quarter) AS period_label,
         raw_revenue AS realized_revenue,
         ROUND(
@@ -133,31 +120,13 @@ ORDER BY sales_year ASC, sales_quarter ASC;
 -- ----------------------------------------------------------------------------
 -- Query 1C — Growth-Dragging Categories (2021 vs. 2025 Comparison)
 -- ----------------------------------------------------------------------------
-
 WITH category_pivot AS (
     SELECT
         dp.product_category AS category_name,
-
-        SUM(CASE
-            WHEN dd.year_num = 2021 THEN foi.net_sales
-            ELSE 0
-        END) AS revenue_2021,
-
-        SUM(CASE
-            WHEN dd.year_num = 2025 THEN foi.net_sales
-            ELSE 0
-        END) AS revenue_2025,
-
-        SUM(CASE
-            WHEN dd.year_num = 2021 THEN foi.profit
-            ELSE 0
-        END) AS profit_2021,
-
-        SUM(CASE
-            WHEN dd.year_num = 2025 THEN foi.profit
-            ELSE 0
-        END) AS profit_2025
-
+        SUM(CASE WHEN dd.year_num = 2021 THEN foi.net_sales ELSE 0 END) AS revenue_2021,
+        SUM(CASE WHEN dd.year_num = 2025 THEN foi.net_sales ELSE 0 END) AS revenue_2025,
+        SUM(CASE WHEN dd.year_num = 2021 THEN foi.profit    ELSE 0 END) AS profit_2021,
+        SUM(CASE WHEN dd.year_num = 2025 THEN foi.profit    ELSE 0 END) AS profit_2025
     FROM fact_order_items foi
     INNER JOIN fact_orders fo
         ON fo.order_id = foi.order_id
@@ -165,87 +134,190 @@ WITH category_pivot AS (
         ON dd.date_key = fo.date_key
     INNER JOIN dim_erp_product_info dp
         ON dp.product_key = foi.product_key
-
     WHERE fo.order_status = 'Completed'
       AND dd.year_num IN (2021, 2025)
-
     GROUP BY dp.product_category
 ),
-
 category_growth AS (
     SELECT
         category_name,
-
         revenue_2021,
         revenue_2025,
         revenue_2025 - revenue_2021 AS revenue_change,
-
         ROUND(
-            (revenue_2025 - revenue_2021)
-            / NULLIF(revenue_2021, 0) * 100,
+            (revenue_2025 - revenue_2021) / NULLIF(revenue_2021, 0) * 100.0,
             2
         ) AS revenue_growth_pct,
-
         profit_2021,
         profit_2025,
         profit_2025 - profit_2021 AS profit_change,
-
         ROUND(
-            (profit_2025 - profit_2021)
-            / NULLIF(profit_2021, 0) * 100,
+            (profit_2025 - profit_2021) / NULLIF(profit_2021, 0) * 100.0,
             2
         ) AS profit_growth_pct,
-
         ROUND(
-            profit_2021 / NULLIF(revenue_2021, 0) * 100,
+            profit_2021 / NULLIF(revenue_2021, 0) * 100.0,
             2
         ) AS profit_margin_2021,
-
         ROUND(
-            profit_2025 / NULLIF(revenue_2025, 0) * 100,
+            profit_2025 / NULLIF(revenue_2025, 0) * 100.0,
             2
         ) AS profit_margin_2025
-
     FROM category_pivot
 ),
-
 category_performance AS (
     SELECT
         *,
+        ROUND(profit_margin_2025 - profit_margin_2021, 2) AS profit_margin_change,
         ROUND(
-            profit_margin_2025 - profit_margin_2021,
-            2
-        ) AS profit_margin_change,
-
-        ROUND(
-            (profit_margin_2025 - profit_margin_2021)
-            / NULLIF(profit_margin_2021, 0) * 100,
+            (profit_margin_2025 - profit_margin_2021) / NULLIF(profit_margin_2021, 0) * 100.0,
             2
         ) AS profit_margin_growth_pct
-
     FROM category_growth
 )
-
 SELECT
     category_name,
-
-    ROUND(revenue_2021 / 1000000.0, 2) AS revenue_2021,
-    ROUND(revenue_2025 / 1000000.0, 2) AS revenue_2025,
+    ROUND(revenue_2021 / 1000000.0, 2)   AS revenue_2021,
+    ROUND(revenue_2025 / 1000000.0, 2)   AS revenue_2025,
     ROUND(revenue_change / 1000000.0, 2) AS revenue_change,
     revenue_growth_pct,
-
-    ROUND(profit_2021 / 1000000.0, 2) AS profit_2021,
-    ROUND(profit_2025 / 1000000.0, 2) AS profit_2025,
-    ROUND(profit_change / 1000000.0, 2) AS profit_change,
+    ROUND(profit_2021 / 1000000.0, 2)    AS profit_2021,
+    ROUND(profit_2025 / 1000000.0, 2)    AS profit_2025,
+    ROUND(profit_change / 1000000.0, 2)  AS profit_change,
     profit_growth_pct,
-
     profit_margin_2021,
     profit_margin_2025,
     profit_margin_change,
     profit_margin_growth_pct
-
 FROM category_performance
-
 ORDER BY
     revenue_growth_pct ASC,
     profit_growth_pct ASC;
+
+/* ============================================================================
+   QUESTION 2: Category Discount Cap & Loss Escalation Thresholds (2021–2025)
+   ----------------------------------------------------------------------------
+   Business Question:
+   What is the maximum discount percentage threshold (discount cap) before an
+   item starts recording negative profit in each product category, and across
+   which discount tiers do losses escalate within each category?
+
+   Analysis Steps:
+   - Query 2A : Category Discount Cap Summary (Hard Cap vs. Soft Cap by
+                product_category, 15 rows)
+   - Query 2B : Category Loss Escalation Matrix by Discount Tier
+                (product_category + discount_tier: 0-30%, 30-35%, 35-40%,
+                40-45%, 45-50%, >50%)
+
+   Methodology Note:
+   - Only orders with 'Completed' status are included.
+   - Line-item grain (fact_order_items) is used so multi-item orders and bulk
+     quantities do not distort item-level margin thresholds.
+   - discount_percentage is stored as a decimal (0.00 to 0.60) and multiplied
+     by 100 for percentage reporting.
+   - Hard Cap (first_loss_disc_pct) = MIN discount (%) where profit < 0.
+   - Soft Cap (max_safe_disc_pct) = MAX discount (%) where profit >= 0.
+   ============================================================================ */
+
+-- ----------------------------------------------------------------------------
+-- Query 2A — Category Discount Cap Summary (Hard Cap vs. Soft Cap by product_category)
+-- ----------------------------------------------------------------------------
+WITH items_profitability AS (
+    SELECT
+        dpi.product_category AS product_category,
+        ROUND(foi.discount_percentage * 100, 2) AS discount_percentage,
+        foi.profit AS profit
+    FROM fact_order_items foi
+    INNER JOIN fact_orders fo
+        ON fo.order_id = foi.order_id
+    INNER JOIN dim_erp_product_info dpi
+        ON dpi.product_key = foi.product_key
+    WHERE fo.order_status = 'Completed'
+),
+category_discount_summary AS (
+    SELECT
+        product_category,
+        COUNT(*) AS total_items,
+        SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) AS total_loss_items,
+        ROUND(
+            SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0),
+            2
+        ) AS loss_rate_pct,
+        ROUND(
+            MIN(CASE WHEN profit < 0 THEN discount_percentage END),
+            2
+        ) AS first_loss_disc_pct,
+        ROUND(
+            MAX(CASE WHEN profit >= 0 THEN discount_percentage END),
+            2
+        ) AS max_safe_disc_pct,
+        ROUND(
+            SUM(CASE WHEN profit < 0 THEN profit ELSE 0 END),
+            2
+        ) AS total_loss_USD
+    FROM items_profitability
+    GROUP BY product_category
+)
+SELECT
+    product_category,
+    total_items,
+    total_loss_items,
+    loss_rate_pct,
+    first_loss_disc_pct,
+    max_safe_disc_pct,
+    total_loss_USD
+FROM category_discount_summary
+ORDER BY first_loss_disc_pct ASC;
+
+-- ----------------------------------------------------------------------------
+-- Query 2B — Category Loss Escalation Matrix by Discount Tier
+--              (product_category + discount_tier: 0-30%, 30-35%, 35-40%,
+--              40-45%, 45-50%, >50%)
+-- ----------------------------------------------------------------------------
+WITH category_items_profitability AS (
+    SELECT
+        dpi.product_category AS product_category,
+        CASE
+            WHEN foi.discount_percentage * 100 <= 30 THEN '0-30%'
+            WHEN foi.discount_percentage * 100 <= 35 THEN '30-35%'
+            WHEN foi.discount_percentage * 100 <= 40 THEN '35-40%'
+            WHEN foi.discount_percentage * 100 <= 45 THEN '40-45%'
+            WHEN foi.discount_percentage * 100 <= 50 THEN '45-50%'
+            ELSE '>50%'
+        END AS discount_range,
+        foi.profit AS profit
+    FROM fact_order_items foi
+    INNER JOIN fact_orders fo
+        ON fo.order_id = foi.order_id
+    INNER JOIN dim_erp_product_info dpi
+        ON dpi.product_key = foi.product_key
+    WHERE fo.order_status = 'Completed'
+),
+category_disc_tier_summary AS (
+    SELECT
+        product_category,
+        discount_range,
+        COUNT(*) AS total_items,
+        SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) AS loss_items,
+        ROUND(
+            SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0),
+            2
+        ) AS loss_rate_pct,
+        ROUND(
+            SUM(CASE WHEN profit < 0 THEN profit ELSE 0 END),
+            2
+        ) AS total_loss_USD
+    FROM category_items_profitability
+    GROUP BY product_category, discount_range
+)
+SELECT
+    product_category,
+    discount_range,
+    total_items,
+    loss_items,
+    loss_rate_pct,
+    total_loss_USD
+FROM category_disc_tier_summary
+ORDER BY
+    product_category ASC,
+    FIELD(discount_range, '0-30%', '30-35%', '35-40%', '40-45%', '45-50%', '>50%');
