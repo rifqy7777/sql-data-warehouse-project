@@ -321,3 +321,112 @@ FROM category_disc_tier_summary
 ORDER BY
     product_category ASC,
     FIELD(discount_range, '0-30%', '30-35%', '35-40%', '40-45%', '45-50%', '>50%');
+
+/* ============================================================================
+   QUESTION 3: Subcategory Volume vs. Loss Rate Matrix & Root-Cause Diagnosis
+   ----------------------------------------------------------------------------
+   Business Question:
+   Which product categories and subcategories combine high sales volume with the
+   highest share of loss-making items (such as Electronics with 962 loss items
+   and Automotive with 823 loss items), and are losses driven by excessive
+   discounts or thin base supplier margins?
+
+   Analysis Structure:
+   - CTE (subcat_summary) : Aggregates line-item performance at the
+                            product_category and product_subcategory level
+                            (total_items, units_sold, net_revenue, loss_items,
+                            loss_rate_pct, total_loss_usd, avg_base_margin_pct,
+                            and avg_discount_pct).
+   - Outer Query          : Benchmarks each subcategory against overall averages
+                            using AVG() OVER() and classifies subcats into
+                            2D performance quadrants (High/Low Volume vs.
+                            High/Low Loss Rate) to isolate priority fixes.
+
+   Methodology Note:
+   - Only orders with 'Completed' status are included to exclude cancelled or
+     returned transactions from profitability ratios.
+   - Three distinct volume metrics are separated: total_items (COUNT(*) as
+     denominator for loss_rate_pct), units_sold (SUM(quantity) for physical
+     units moved), and net_revenue (SUM(net_sales) for net sales value).
+   - loss_rate_pct = (loss_items / total_items) * 100, where loss_items counts
+     line items with profit < 0.
+   - avg_base_margin_pct = AVG((unit_price - product_cost) / NULLIF(unit_price, 0)) * 100
+     measures initial supplier markup; avg_discount_pct = AVG(discount_percentage) * 100
+     measures average discount pressure.
+   - Quadrants compare subcategory units_sold and loss_rate_pct against their
+     respective dataset-wide AVG() OVER() thresholds.
+   ============================================================================ */
+
+WITH subcategory_matrics AS (
+    SELECT
+    	dpi.product_category AS product_category,
+    	dpi.product_subcategory AS product_subcategory,
+    	dpi.unit_price AS unit_price,
+    	dpi.product_cost AS product_cost,
+    	foi.quantity AS quantity,
+    	foi.discount_percentage AS discount_percentage,
+    	foi.net_sales AS net_revenue,
+    	foi.profit AS profit
+    FROM fact_order_items foi
+    INNER JOIN fact_orders fo
+    	ON fo.order_id = foi.order_id
+    INNER JOIN dim_erp_product_info dpi
+    	ON dpi.product_key = foi.product_key
+    WHERE fo.order_status = 'Completed'
+),
+subcat_loss_summary AS (
+	SELECT
+    	product_category,
+    	product_subcategory,
+    	COUNT(*) AS total_items,
+    	SUM(quantity) AS units_sold,
+    	SUM(net_revenue) AS net_revenue,
+    	SUM(
+        	CASE 
+            	WHEN profit < 0 THEN 1 
+            	ELSE 0
+           	END
+        ) AS loss_items,
+    	ROUND(
+        	SUM(CASE 
+                    WHEN profit < 0 THEN 1 
+                    ELSE 0
+                END) 
+            / NULLIF(COUNT(*), 0) * 100, 2
+        ) AS loss_rate_pct,
+    	SUM(
+        	CASE
+            	WHEN profit < 0 THEN profit ELSE 0
+            END
+        ) AS total_loss_usd,
+    	AVG(
+        	(unit_price - product_cost) 
+            /
+            NULLIF(unit_price, 0)
+        ) *100 AS avg_base_margin_pct,
+    	AVG(discount_percentage) *100 AS avg_discount_pct
+    FROM subcategory_matrics
+    GROUP BY product_category, product_subcategory
+)
+SELECT
+	product_category,
+    product_subcategory,
+    total_items,
+    units_sold,
+    net_revenue,
+    loss_items,
+    loss_rate_pct,
+    total_loss_usd,
+    avg_base_margin_pct,
+    avg_discount_pct,
+    CASE
+        WHEN units_sold >= AVG(units_sold) OVER() AND loss_rate_pct >= AVG(loss_rate_pct) OVER()
+            THEN 'High Volume - High Loss'
+        WHEN units_sold >= AVG(units_sold) OVER() AND loss_rate_pct < AVG(loss_rate_pct) OVER()
+            THEN 'High Volume - Low Loss'
+        WHEN units_sold < AVG(units_sold) OVER() AND loss_rate_pct >= AVG(loss_rate_pct) OVER()
+            THEN 'Low Volume - High Loss'
+        ELSE 'Low Volume - Low Loss'
+    END AS performance_quadrant
+FROM subcat_loss_summary
+ORDER BY loss_rate_pct DESC, total_loss_usd ASC;
