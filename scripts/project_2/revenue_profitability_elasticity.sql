@@ -1,3 +1,137 @@
+WITH base_orders AS (
+    SELECT
+        dd.year_num AS order_year,
+        fo.order_id,
+        fo.order_status,
+        fo.net_sales,
+        fo.profit
+    FROM fact_orders fo
+    INNER JOIN dim_date dd
+        ON dd.date_key = fo.date_key
+    WHERE dd.year_num IN (2021, 2025)
+),
+yearly_metrics AS (
+    SELECT
+        order_year,
+        COUNT(DISTINCT order_id) AS total_orders,
+        COUNT(DISTINCT CASE WHEN order_status = 'Completed' THEN order_id END) AS completed_orders,
+        SUM(CASE WHEN order_status = 'Completed' THEN net_sales ELSE 0 END) AS total_revenue,
+        SUM(CASE WHEN order_status = 'Completed' THEN profit ELSE 0 END) AS total_profit,
+        ROUND(
+            (SUM(CASE WHEN order_status = 'Completed' THEN profit ELSE 0 END) / 
+            NULLIF(SUM(CASE WHEN order_status = 'Completed' THEN net_sales ELSE 0 END), 0)) * 100, 
+        2) AS profit_margin_pct,
+        ROUND(
+            SUM(CASE WHEN order_status = 'Completed' THEN net_sales ELSE 0 END) / 
+            NULLIF(COUNT(DISTINCT CASE WHEN order_status = 'Completed' THEN order_id END), 0), 
+        2) AS avg_order_value,
+        ROUND(
+            (COUNT(DISTINCT CASE WHEN order_status = 'Completed' THEN order_id END) / 
+            NULLIF(COUNT(DISTINCT order_id), 0)) * 100, 
+        2) AS fulfillment_rate_pct,
+        ROUND(
+            (COUNT(DISTINCT CASE WHEN order_status = 'Returned' THEN order_id END) / 
+            NULLIF(COUNT(DISTINCT order_id), 0)) * 100, 
+        2) AS return_rate_pct
+    FROM base_orders
+    GROUP BY order_year
+),
+pivoted_metrics AS (
+    SELECT
+        -- 2021 Values
+        MAX(CASE WHEN order_year = 2021 THEN total_orders END) AS orders_2021,
+        MAX(CASE WHEN order_year = 2021 THEN completed_orders END) AS completed_2021,
+        MAX(CASE WHEN order_year = 2021 THEN total_revenue END) AS revenue_2021,
+        MAX(CASE WHEN order_year = 2021 THEN total_profit END) AS profit_2021,
+        MAX(CASE WHEN order_year = 2021 THEN profit_margin_pct END) AS margin_2021,
+        MAX(CASE WHEN order_year = 2021 THEN avg_order_value END) AS aov_2021,
+        MAX(CASE WHEN order_year = 2021 THEN fulfillment_rate_pct END) AS fulfillment_2021,
+        MAX(CASE WHEN order_year = 2021 THEN return_rate_pct END) AS return_2021,
+
+        -- 2025 Values
+        MAX(CASE WHEN order_year = 2025 THEN total_orders END) AS orders_2025,
+        MAX(CASE WHEN order_year = 2025 THEN completed_orders END) AS completed_2025,
+        MAX(CASE WHEN order_year = 2025 THEN total_revenue END) AS revenue_2025,
+        MAX(CASE WHEN order_year = 2025 THEN total_profit END) AS profit_2025,
+        MAX(CASE WHEN order_year = 2025 THEN profit_margin_pct END) AS margin_2025,
+        MAX(CASE WHEN order_year = 2025 THEN avg_order_value END) AS aov_2025,
+        MAX(CASE WHEN order_year = 2025 THEN fulfillment_rate_pct END) AS fulfillment_2025,
+        MAX(CASE WHEN order_year = 2025 THEN return_rate_pct END) AS return_2025
+    FROM yearly_metrics
+)
+-- Unpivot ke format tabel laporan (Metric | 2021 | 2025 | Growth)
+SELECT 
+    'Total Orders' AS metric,
+    orders_2021 AS val_2021,
+    orders_2025 AS val_2025,
+    ROUND(((orders_2025 - orders_2021) / NULLIF(orders_2021, 0)) * 100, 2) AS growth_pct
+FROM pivoted_metrics
+
+UNION ALL
+
+SELECT 
+    'Completed Orders',
+    completed_2021,
+    completed_2025,
+    ROUND(((completed_2025 - completed_2021) / NULLIF(completed_2021, 0)) * 100, 2)
+FROM pivoted_metrics
+
+UNION ALL
+
+SELECT 
+    'Total Revenue',
+    revenue_2021,
+    revenue_2025,
+    ROUND(((revenue_2025 - revenue_2021) / NULLIF(revenue_2021, 0)) * 100, 2)
+FROM pivoted_metrics
+
+UNION ALL
+
+SELECT 
+    'Total Profit',
+    profit_2021,
+    profit_2025,
+    ROUND(((profit_2025 - profit_2021) / NULLIF(profit_2021, 0)) * 100, 2)
+FROM pivoted_metrics
+
+UNION ALL
+
+SELECT 
+    'Average Order Value (AOV)',
+    aov_2021,
+    aov_2025,
+    ROUND(((aov_2025 - aov_2021) / NULLIF(aov_2021, 0)) * 100, 2)
+FROM pivoted_metrics
+
+UNION ALL
+
+-- Khusus metrik rasio/persentase: menggunakan selisih poin persentase (percentage points)
+SELECT 
+    'Profit Margin (%)',
+    margin_2021,
+    margin_2025,
+    ROUND(margin_2025 - margin_2021, 2)
+FROM pivoted_metrics
+
+UNION ALL
+
+SELECT 
+    'Order Fulfillment Rate (%)',
+    fulfillment_2021,
+    fulfillment_2025,
+    ROUND(fulfillment_2025 - fulfillment_2021, 2)
+FROM pivoted_metrics
+
+UNION ALL
+
+SELECT 
+    'Return Rate (%)',
+    return_2021,
+    return_2025,
+    ROUND(return_2025 - return_2021, 2)
+FROM pivoted_metrics;
+
+
 /* ============================================================================
    QUESTION 1: Revenue & Net Profit Growth Trends and Growth-Dragging Categories (2021–2025)
    ----------------------------------------------------------------------------
