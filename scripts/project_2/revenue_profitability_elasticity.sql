@@ -430,3 +430,105 @@ SELECT
     END AS performance_quadrant
 FROM subcat_loss_summary
 ORDER BY loss_rate_pct DESC, total_loss_usd ASC;
+
+/* ============================================================================
+   QUESTION 4: Prescriptive Discount Cap Simulation (35% vs. 40% Cap)
+   ----------------------------------------------------------------------------
+   Business Question:
+   If maximum ERP discount thresholds are capped at 35% or 40% on completed
+   orders, how much incremental profit (recovery in USD and percentage uplift)
+   can be captured across product categories, and how many loss-making line
+   items flip from negative to non-negative profit?
+
+   Analysis Structure:
+   - CTE (simulated_items) : Models counterfactual line-item profit per order
+                             item by applying discount delta adjustments only
+                             when discount_percentage exceeds the 40% or 35%
+                             cap threshold while keeping COGS/HPP intact.
+   - Outer Query           : Aggregates actual_profit, profit_cap_40,
+                             profit_cap_35, recovery amounts, uplift percentages,
+                             total_items, and rescued loss-making items grouped
+                             by product_category, ordered by recovery_cap_35 DESC.
+
+   Methodology Note:
+   - Only orders with 'Completed' status are included to reflect realized sales
+     and exclude cancelled or returned transactions from baseline profit.
+   - All completed items remain in the calculation (avoiding a WHERE filter on
+     high discounts) so total baseline profit is preserved as the denominator
+     for uplift_cap_35_pct and uplift_cap_40_pct.
+   - Counterfactual profit uses marginal discount savings:
+     profit + (gross_sales * (discount_percentage - cap)) when discount_percentage
+     exceeds the cap threshold (assuming decimal scale e.g. 0.40 for 40%; scale
+     accordingly if stored as 0-100).
+   - rescued_items tracks line items where actual_profit < 0 turns into
+     profit_cap >= 0 after capping discounts.
+   - Assumes demand volume remains constant (ceteris paribus) after tightening
+     discount caps, ignoring potential price-elasticity drop-offs.
+   ============================================================================ */
+
+
+WITH product_matrics AS(
+	SELECT
+    	dpi.product_category AS product_category,
+    	foi.discount_percentage AS discount_percentage,
+    	foi.gross_sales AS gross_sales,
+    	foi.profit AS profit
+    FROM fact_order_items foi
+    INNER JOIN fact_orders fo
+    	ON fo.order_id = foi.order_id
+    INNER JOIN dim_erp_product_info dpi
+    	ON dpi.product_key = foi.product_key
+    WHERE fo.order_status = 'Completed'
+),
+discount_cap_simulation AS (
+	SELECT
+    	product_category,
+    	profit AS actual_profit,
+        ROUND(CASE
+    		WHEN discount_percentage > 0.35
+    		THEN profit + (gross_sales * (discount_percentage - 0.35))
+    		ELSE profit
+    	END, 2) AS profit_cap_35,
+    	ROUND(CASE
+    		WHEN discount_percentage > 0.40
+    		THEN profit + (gross_sales * (discount_percentage - 0.40))
+    		ELSE profit
+    	END, 2) AS profit_cap_40
+    FROM product_matrics
+),
+discount_cap_summary AS (
+	SELECT
+        product_category,
+        ROUND(SUM(actual_profit), 2) AS actual_profit,
+        ROUND(SUM(profit_cap_40), 2) AS profit_cap_40,
+        ROUND(SUM(profit_cap_40 - actual_profit), 2) AS recovery_cap_40,
+        ROUND(SUM(profit_cap_35), 2) AS profit_cap_35,
+        ROUND(SUM(profit_cap_35 - actual_profit), 2) AS recovery_cap_35,
+        ROUND(
+            SUM(profit_cap_40 - actual_profit)
+            / NULLIF(SUM(actual_profit), 0) * 100,
+            2
+        ) AS uplift_cap_40_pct,
+        ROUND(
+            SUM(profit_cap_35 - actual_profit)
+            / NULLIF(SUM(actual_profit), 0) * 100,
+            2
+        ) AS uplift_cap_35_pct,
+        COUNT(*) AS total_items,
+        SUM(CASE WHEN actual_profit < 0 AND profit_cap_40 >= 0 THEN 1 ELSE 0 END) AS rescued_items_40,
+        SUM(CASE WHEN actual_profit < 0 AND profit_cap_35 >= 0 THEN 1 ELSE 0 END) AS rescued_items_35
+    FROM discount_cap_simulation
+    GROUP BY product_category
+)
+SELECT
+	product_category,
+    actual_profit,
+    recovery_cap_40,
+    recovery_cap_35,
+    uplift_cap_40_pct,
+    uplift_cap_35_pct,
+    total_items,
+    rescued_items_40,
+    rescued_items_35
+FROM discount_cap_summary
+ORDER BY recovery_cap_35 DESC;
