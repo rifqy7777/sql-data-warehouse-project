@@ -532,3 +532,41 @@ SELECT
     rescued_items_35
 FROM discount_cap_summary
 ORDER BY recovery_cap_35 DESC;
+
+/* ============================================================================
+   QUESTION X: Brand & Supplier Scorecard (Volume, Margin & Rating Alignment)
+   ----------------------------------------------------------------------------
+   Business Question:
+   How do brand and supplier combinations compare across sales volume, catalog
+   gross margin (unit_price - product_cost), realized net margin, and average
+   product_rating to guide vendor contract and renegotiation decisions?
+
+   Analysis Structure:
+   - CTE (vendor_performance) : Aggregates active SKU count, physical volume,
+                                net revenue, catalog gross margin (USD and %),
+                                realized net margin (%), and average product
+                                rating at the (dpi.brand, dpi.supplier) level.
+   - Outer Query              : Ranks combinations by net_revenue using
+                                DENSE_RANK() OVER(), benchmarks realized net
+                                margin and product rating against overall
+                                averages via AVG() OVER(), and assigns
+                                vendor_tier classifications sorted by
+                                net_revenue DESC.
+
+   Methodology Note:
+   - Only orders with 'Completed' status are included so scorecard metrics
+     reflect realized sales rather than cancelled or returned orders.
+   - Grouped by (dpi.brand, dpi.supplier) with COUNT(DISTINCT dpi.product_key)
+     as active_skus so multi-supplier brands or multi-brand suppliers are not
+     conflated.
+   - Displays both catalog gross margin (avg_gross_margin_usd and
+     avg_gross_margin_pct from unit_price and product_cost) and realized net
+     margin (realized_net_margin_pct = SUM(profit) / NULLIF(SUM(net_sales), 0)
+     * 100) to expose margin erosion from discounting and costs.
+   - AVG(dpi.product_rating) after joining to fact_order_items produces a
+     line-item / order-frequency weighted rating rather than a simple SKU
+     average, reflecting ratings weighted by purchase occurrence.
+   - vendor_tier compares each pair's realized_net_margin_pct and
+     avg_product_rating against dataset-wide AVG() OVER() benchmarks.
+   ============================================================================ */
+
