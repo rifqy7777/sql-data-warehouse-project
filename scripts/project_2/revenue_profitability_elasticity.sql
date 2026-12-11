@@ -34,6 +34,7 @@ Executive KPI Summary & Baseline Benchmark (2021 vs. 2025)
 /* ============================================================================
    Executive KPI Summary & Baseline Benchmark (2021 vs. 2025)
    ============================================================================ */
+CREATE OR REPLACE VIEW vw_executive_kpi_summary AS
 WITH base_orders AS (
     SELECT
         dd.year_num AS order_year,
@@ -188,6 +189,7 @@ FROM pivoted_metrics;
 -- ----------------------------------------------------------------------------
 -- Query 1A — Annual Trend & YoY Growth (2021–2025)
 -- ----------------------------------------------------------------------------
+CREATE OR REPLACE VIEW vw_annual_performance_yoy AS
 WITH yearly_performance AS (
     -- Langkah 1: Agregasi pendapatan & laba bersih per tahun untuk order Completed
     SELECT
@@ -234,12 +236,12 @@ SELECT
     CONCAT(ROUND(net_profit / 1000000.0, 2), 'M')       AS net_profit,
     CONCAT(yoy_net_profit_pct, '%')                     AS yoy_net_profit,
     CONCAT(net_margin_pct, '%')                         AS net_margin_pct
-FROM yoy_growth_pct
-ORDER BY order_year ASC;
+FROM yoy_growth_pct;
 
 -- ----------------------------------------------------------------------------
 -- Query 1B — Quarterly Trend & QoQ Growth (2021 Q1 – 2025 Q4)
 -- ----------------------------------------------------------------------------
+CREATE OR REPLACE VIEW vw_quarterly_performance_qoq AS
 WITH quarterly_performance AS (
     -- Langkah 1: Agregasi pendapatan & laba bersih per tahun dan kuartal
     SELECT
@@ -284,19 +286,20 @@ SELECT
     CONCAT(qoq_revenue_pct, '%')                        AS qoq_revenue,
     CONCAT(ROUND(net_profit / 1000000.0, 2), 'M')       AS net_profit,
     CONCAT(qoq_net_profit_pct, '%')                     AS qoq_net_profit
-FROM qoq_growth_pct
-ORDER BY sales_year ASC, sales_quarter ASC;
+FROM qoq_growth_pct;
 
 -- ----------------------------------------------------------------------------
 -- Query 1C — Growth-Dragging Categories (2021 vs. 2025 Comparison)
 -- ----------------------------------------------------------------------------
+CREATE OR REPLACE VIEW vw_category_growth_comparison AS
+
 WITH category_pivot AS (
     SELECT
         dp.product_category AS category_name,
         SUM(CASE WHEN dd.year_num = 2021 THEN foi.net_sales ELSE 0 END) AS revenue_2021,
         SUM(CASE WHEN dd.year_num = 2025 THEN foi.net_sales ELSE 0 END) AS revenue_2025,
-        SUM(CASE WHEN dd.year_num = 2021 THEN foi.profit    ELSE 0 END) AS profit_2021,
-        SUM(CASE WHEN dd.year_num = 2025 THEN foi.profit    ELSE 0 END) AS profit_2025
+        SUM(CASE WHEN dd.year_num = 2021 THEN foi.profit ELSE 0 END) AS profit_2021,
+        SUM(CASE WHEN dd.year_num = 2025 THEN foi.profit ELSE 0 END) AS profit_2025
     FROM fact_order_items foi
     INNER JOIN fact_orders fo
         ON fo.order_id = foi.order_id
@@ -308,6 +311,7 @@ WITH category_pivot AS (
       AND dd.year_num IN (2021, 2025)
     GROUP BY dp.product_category
 ),
+
 category_growth AS (
     SELECT
         category_name,
@@ -325,44 +329,38 @@ category_growth AS (
             (profit_2025 - profit_2021) / NULLIF(profit_2021, 0) * 100.0,
             2
         ) AS profit_growth_pct,
-        ROUND(
-            profit_2021 / NULLIF(revenue_2021, 0) * 100.0,
-            2
-        ) AS profit_margin_2021,
-        ROUND(
-            profit_2025 / NULLIF(revenue_2025, 0) * 100.0,
-            2
-        ) AS profit_margin_2025
+        ROUND(profit_2021 / NULLIF(revenue_2021, 0) * 100.0, 2) AS profit_margin_2021,
+        ROUND(profit_2025 / NULLIF(revenue_2025, 0) * 100.0, 2) AS profit_margin_2025
     FROM category_pivot
 ),
+
 category_performance AS (
     SELECT
         *,
         ROUND(profit_margin_2025 - profit_margin_2021, 2) AS profit_margin_change,
         ROUND(
-            (profit_margin_2025 - profit_margin_2021) / NULLIF(profit_margin_2021, 0) * 100.0,
+            (profit_margin_2025 - profit_margin_2021)
+            / NULLIF(profit_margin_2021, 0) * 100.0,
             2
         ) AS profit_margin_growth_pct
     FROM category_growth
 )
+
 SELECT
     category_name,
-    ROUND(revenue_2021 / 1000000.0, 2)   AS revenue_2021,
-    ROUND(revenue_2025 / 1000000.0, 2)   AS revenue_2025,
+    ROUND(revenue_2021 / 1000000.0, 2) AS revenue_2021,
+    ROUND(revenue_2025 / 1000000.0, 2) AS revenue_2025,
     ROUND(revenue_change / 1000000.0, 2) AS revenue_change,
     revenue_growth_pct,
-    ROUND(profit_2021 / 1000000.0, 2)    AS profit_2021,
-    ROUND(profit_2025 / 1000000.0, 2)    AS profit_2025,
-    ROUND(profit_change / 1000000.0, 2)  AS profit_change,
+    ROUND(profit_2021 / 1000000.0, 2) AS profit_2021,
+    ROUND(profit_2025 / 1000000.0, 2) AS profit_2025,
+    ROUND(profit_change / 1000000.0, 2) AS profit_change,
     profit_growth_pct,
     profit_margin_2021,
     profit_margin_2025,
     profit_margin_change,
     profit_margin_growth_pct
-FROM category_performance
-ORDER BY
-    revenue_growth_pct ASC,
-    profit_growth_pct ASC;
+FROM category_performance;
 
 /* ============================================================================
    QUESTION 2: Category Discount Cap & Loss Escalation Thresholds (2021–2025)
@@ -392,6 +390,8 @@ ORDER BY
 -- ----------------------------------------------------------------------------
 -- Query 2A — Category Discount Cap Summary (Hard Cap vs. Soft Cap by product_category)
 -- ----------------------------------------------------------------------------
+CREATE OR REPLACE VIEW vw_category_discount_cap AS
+
 WITH items_profitability AS (
     SELECT
         dpi.product_category AS product_category,
@@ -404,13 +404,15 @@ WITH items_profitability AS (
         ON dpi.product_key = foi.product_key
     WHERE fo.order_status = 'Completed'
 ),
+
 category_discount_summary AS (
     SELECT
         product_category,
         COUNT(*) AS total_items,
         SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) AS total_loss_items,
         ROUND(
-            SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0),
+            SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) * 100.0
+            / NULLIF(COUNT(*), 0),
             2
         ) AS loss_rate_pct,
         ROUND(
@@ -428,6 +430,7 @@ category_discount_summary AS (
     FROM items_profitability
     GROUP BY product_category
 )
+
 SELECT
     product_category,
     total_items,
@@ -436,14 +439,15 @@ SELECT
     first_loss_disc_pct,
     max_safe_disc_pct,
     total_loss_USD
-FROM category_discount_summary
-ORDER BY first_loss_disc_pct ASC;
+FROM category_discount_summary;
 
 -- ----------------------------------------------------------------------------
 -- Query 2B — Category Loss Escalation Matrix by Discount Tier
 --              (product_category + discount_tier: 0-30%, 30-35%, 35-40%,
 --              40-45%, 45-50%, >50%)
 -- ----------------------------------------------------------------------------
+CREATE OR REPLACE VIEW vw_category_discount_tier_profitability AS
+
 WITH category_items_profitability AS (
     SELECT
         dpi.product_category AS product_category,
@@ -463,6 +467,7 @@ WITH category_items_profitability AS (
         ON dpi.product_key = foi.product_key
     WHERE fo.order_status = 'Completed'
 ),
+
 category_disc_tier_summary AS (
     SELECT
         product_category,
@@ -470,7 +475,8 @@ category_disc_tier_summary AS (
         COUNT(*) AS total_items,
         SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) AS loss_items,
         ROUND(
-            SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) * 100.0 / NULLIF(COUNT(*), 0),
+            SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) * 100.0
+            / NULLIF(COUNT(*), 0),
             2
         ) AS loss_rate_pct,
         ROUND(
@@ -478,8 +484,11 @@ category_disc_tier_summary AS (
             2
         ) AS total_loss_USD
     FROM category_items_profitability
-    GROUP BY product_category, discount_range
+    GROUP BY
+        product_category,
+        discount_range
 )
+
 SELECT
     product_category,
     discount_range,
@@ -490,7 +499,15 @@ SELECT
 FROM category_disc_tier_summary
 ORDER BY
     product_category ASC,
-    FIELD(discount_range, '0-30%', '30-35%', '35-40%', '40-45%', '45-50%', '>50%');
+    FIELD(
+        discount_range,
+        '0-30%',
+        '30-35%',
+        '35-40%',
+        '40-45%',
+        '45-50%',
+        '>50%'
+    );
 
 /* ============================================================================
    QUESTION 3: Subcategory Volume vs. Loss Rate Matrix & Root-Cause Diagnosis
@@ -527,59 +544,67 @@ ORDER BY
      respective dataset-wide AVG() OVER() thresholds.
    ============================================================================ */
 
+CREATE OR REPLACE VIEW vw_subcategory_loss_performance AS
+
 WITH subcategory_matrics AS (
     SELECT
-    	dpi.product_category AS product_category,
-    	dpi.product_subcategory AS product_subcategory,
-    	dpi.unit_price AS unit_price,
-    	dpi.product_cost AS product_cost,
-    	foi.quantity AS quantity,
-    	foi.discount_percentage AS discount_percentage,
-    	foi.net_sales AS net_revenue,
-    	foi.profit AS profit
+        dpi.product_category AS product_category,
+        dpi.product_subcategory AS product_subcategory,
+        dpi.unit_price AS unit_price,
+        dpi.product_cost AS product_cost,
+        foi.quantity AS quantity,
+        foi.discount_percentage AS discount_percentage,
+        foi.net_sales AS net_revenue,
+        foi.profit AS profit
     FROM fact_order_items foi
     INNER JOIN fact_orders fo
-    	ON fo.order_id = foi.order_id
+        ON fo.order_id = foi.order_id
     INNER JOIN dim_erp_product_info dpi
-    	ON dpi.product_key = foi.product_key
+        ON dpi.product_key = foi.product_key
     WHERE fo.order_status = 'Completed'
 ),
+
 subcat_loss_summary AS (
-	SELECT
-    	product_category,
-    	product_subcategory,
-    	COUNT(*) AS total_items,
-    	SUM(quantity) AS units_sold,
-    	SUM(net_revenue) AS net_revenue,
-    	SUM(
-        	CASE 
-            	WHEN profit < 0 THEN 1 
-            	ELSE 0
-           	END
+    SELECT
+        product_category,
+        product_subcategory,
+        COUNT(*) AS total_items,
+        SUM(quantity) AS units_sold,
+        SUM(net_revenue) AS net_revenue,
+        SUM(
+            CASE
+                WHEN profit < 0 THEN 1
+                ELSE 0
+            END
         ) AS loss_items,
-    	ROUND(
-        	SUM(CASE 
-                    WHEN profit < 0 THEN 1 
+        ROUND(
+            SUM(
+                CASE
+                    WHEN profit < 0 THEN 1
                     ELSE 0
-                END) 
-            / NULLIF(COUNT(*), 0) * 100, 2
+                END
+            ) / NULLIF(COUNT(*), 0) * 100,
+            2
         ) AS loss_rate_pct,
-    	SUM(
-        	CASE
-            	WHEN profit < 0 THEN profit ELSE 0
+        SUM(
+            CASE
+                WHEN profit < 0 THEN profit
+                ELSE 0
             END
         ) AS total_loss_usd,
-    	AVG(
-        	(unit_price - product_cost) 
-            /
-            NULLIF(unit_price, 0)
-        ) *100 AS avg_base_margin_pct,
-    	AVG(discount_percentage) *100 AS avg_discount_pct
+        AVG(
+            (unit_price - product_cost)
+            / NULLIF(unit_price, 0)
+        ) * 100 AS avg_base_margin_pct,
+        AVG(discount_percentage) * 100 AS avg_discount_pct
     FROM subcategory_matrics
-    GROUP BY product_category, product_subcategory
+    GROUP BY
+        product_category,
+        product_subcategory
 )
+
 SELECT
-	product_category,
+    product_category,
     product_subcategory,
     total_items,
     units_sold,
@@ -590,16 +615,21 @@ SELECT
     avg_base_margin_pct,
     avg_discount_pct,
     CASE
-        WHEN units_sold >= AVG(units_sold) OVER() AND loss_rate_pct >= AVG(loss_rate_pct) OVER()
+        WHEN units_sold >= AVG(units_sold) OVER()
+             AND loss_rate_pct >= AVG(loss_rate_pct) OVER()
             THEN 'High Volume - High Loss'
-        WHEN units_sold >= AVG(units_sold) OVER() AND loss_rate_pct < AVG(loss_rate_pct) OVER()
+
+        WHEN units_sold >= AVG(units_sold) OVER()
+             AND loss_rate_pct < AVG(loss_rate_pct) OVER()
             THEN 'High Volume - Low Loss'
-        WHEN units_sold < AVG(units_sold) OVER() AND loss_rate_pct >= AVG(loss_rate_pct) OVER()
+
+        WHEN units_sold < AVG(units_sold) OVER()
+             AND loss_rate_pct >= AVG(loss_rate_pct) OVER()
             THEN 'Low Volume - High Loss'
+
         ELSE 'Low Volume - Low Loss'
     END AS performance_quadrant
-FROM subcat_loss_summary
-ORDER BY loss_rate_pct DESC, total_loss_usd ASC;
+FROM subcat_loss_summary;
 
 /* ============================================================================
    QUESTION 4: Prescriptive Discount Cap Simulation (35% vs. 40% Cap)
@@ -635,39 +665,47 @@ ORDER BY loss_rate_pct DESC, total_loss_usd ASC;
    - Assumes demand volume remains constant (ceteris paribus) after tightening
      discount caps, ignoring potential price-elasticity drop-offs.
    ============================================================================ */
+CREATE OR REPLACE VIEW vw_discount_cap_simulation AS
 
-
-WITH product_matrics AS(
-	SELECT
-    	dpi.product_category AS product_category,
-    	foi.discount_percentage AS discount_percentage,
-    	foi.gross_sales AS gross_sales,
-    	foi.profit AS profit
+WITH product_matrics AS (
+    SELECT
+        dpi.product_category AS product_category,
+        foi.discount_percentage AS discount_percentage,
+        foi.gross_sales AS gross_sales,
+        foi.profit AS profit
     FROM fact_order_items foi
     INNER JOIN fact_orders fo
-    	ON fo.order_id = foi.order_id
+        ON fo.order_id = foi.order_id
     INNER JOIN dim_erp_product_info dpi
-    	ON dpi.product_key = foi.product_key
+        ON dpi.product_key = foi.product_key
     WHERE fo.order_status = 'Completed'
 ),
+
 discount_cap_simulation AS (
-	SELECT
-    	product_category,
-    	profit AS actual_profit,
-        ROUND(CASE
-    		WHEN discount_percentage > 0.35
-    		THEN profit + (gross_sales * (discount_percentage - 0.35))
-    		ELSE profit
-    	END, 2) AS profit_cap_35,
-    	ROUND(CASE
-    		WHEN discount_percentage > 0.40
-    		THEN profit + (gross_sales * (discount_percentage - 0.40))
-    		ELSE profit
-    	END, 2) AS profit_cap_40
+    SELECT
+        product_category,
+        profit AS actual_profit,
+        ROUND(
+            CASE
+                WHEN discount_percentage > 0.35
+                THEN profit + (gross_sales * (discount_percentage - 0.35))
+                ELSE profit
+            END,
+            2
+        ) AS profit_cap_35,
+        ROUND(
+            CASE
+                WHEN discount_percentage > 0.40
+                THEN profit + (gross_sales * (discount_percentage - 0.40))
+                ELSE profit
+            END,
+            2
+        ) AS profit_cap_40
     FROM product_matrics
 ),
+
 discount_cap_summary AS (
-	SELECT
+    SELECT
         product_category,
         ROUND(SUM(actual_profit), 2) AS actual_profit,
         ROUND(SUM(profit_cap_40), 2) AS profit_cap_40,
@@ -685,13 +723,24 @@ discount_cap_summary AS (
             2
         ) AS uplift_cap_35_pct,
         COUNT(*) AS total_items,
-        SUM(CASE WHEN actual_profit < 0 AND profit_cap_40 >= 0 THEN 1 ELSE 0 END) AS rescued_items_40,
-        SUM(CASE WHEN actual_profit < 0 AND profit_cap_35 >= 0 THEN 1 ELSE 0 END) AS rescued_items_35
+        SUM(
+            CASE
+                WHEN actual_profit < 0 AND profit_cap_40 >= 0
+                THEN 1 ELSE 0
+            END
+        ) AS rescued_items_40,
+        SUM(
+            CASE
+                WHEN actual_profit < 0 AND profit_cap_35 >= 0
+                THEN 1 ELSE 0
+            END
+        ) AS rescued_items_35
     FROM discount_cap_simulation
     GROUP BY product_category
 )
+
 SELECT
-	product_category,
+    product_category,
     actual_profit,
     recovery_cap_40,
     recovery_cap_35,
@@ -700,8 +749,7 @@ SELECT
     total_items,
     rescued_items_40,
     rescued_items_35
-FROM discount_cap_summary
-ORDER BY recovery_cap_35 DESC;
+FROM discount_cap_summary;
 
 /* ============================================================================
    QUESTION 5: Brand & Supplier Scorecard (Volume, Margin & Rating Alignment)
@@ -742,17 +790,19 @@ ORDER BY recovery_cap_35 DESC;
 /* ============================================================================
    QUESTION 5: Brand & Supplier Performance Scorecard (2021-2025)
    ============================================================================ */
+CREATE OR REPLACE VIEW vw_vendor_performance_scorecard AS
+
 WITH vendor_metrics AS (
     SELECT
-        dpi.brand             AS brand,
-        dpi.supplier          AS supplier,
-        dpi.unit_price        AS unit_price,
-        dpi.product_cost      AS product_cost,
-        dpi.product_rating    AS product_rating,
-        foi.quantity          AS unit_sold,
-        foi.net_sales         AS net_sales,
-        foi.profit            AS profit,
-        foi.product_key       AS product_key
+        dpi.brand AS brand,
+        dpi.supplier AS supplier,
+        dpi.unit_price AS unit_price,
+        dpi.product_cost AS product_cost,
+        dpi.product_rating AS product_rating,
+        foi.quantity AS unit_sold,
+        foi.net_sales AS net_sales,
+        foi.profit AS profit,
+        foi.product_key AS product_key
     FROM fact_order_items foi
     INNER JOIN fact_orders fo
         ON foi.order_id = fo.order_id
@@ -760,23 +810,35 @@ WITH vendor_metrics AS (
         ON dpi.product_key = foi.product_key
     WHERE fo.order_status = 'Completed'
 ),
+
 vendor_performance AS (
     SELECT
         brand,
         supplier,
-        COUNT(DISTINCT product_key)                                              AS active_skus,
-        SUM(unit_sold)                                                           AS units_sold,
-        ROUND(SUM(net_sales), 2)                                                 AS net_revenue,
-        ROUND(SUM(profit), 2)                                                    AS net_profit,
-        ROUND(AVG(unit_price - product_cost), 2)                                 AS avg_gross_margin_usd,
-        ROUND(AVG((unit_price - product_cost) / NULLIF(unit_price, 0)) * 100, 2) AS avg_gross_margin_pct,
-        ROUND(SUM(profit) / NULLIF(SUM(net_sales), 0) * 100, 2)                  AS realized_net_margin_pct,
-        ROUND(AVG(product_rating), 2)                                            AS avg_product_rating
+        COUNT(DISTINCT product_key) AS active_skus,
+        SUM(unit_sold) AS units_sold,
+        ROUND(SUM(net_sales), 2) AS net_revenue,
+        ROUND(SUM(profit), 2) AS net_profit,
+        ROUND(AVG(unit_price - product_cost), 2) AS avg_gross_margin_usd,
+        ROUND(
+            AVG((unit_price - product_cost) / NULLIF(unit_price, 0)) * 100,
+            2
+        ) AS avg_gross_margin_pct,
+        ROUND(
+            SUM(profit) / NULLIF(SUM(net_sales), 0) * 100,
+            2
+        ) AS realized_net_margin_pct,
+        ROUND(AVG(product_rating), 2) AS avg_product_rating
     FROM vendor_metrics
-    GROUP BY brand, supplier
+    GROUP BY
+        brand,
+        supplier
 )
+
 SELECT
-    DENSE_RANK() OVER (ORDER BY net_revenue DESC) AS revenue_rank,
+    DENSE_RANK() OVER (
+        ORDER BY net_revenue DESC
+    ) AS revenue_rank,
     brand,
     supplier,
     active_skus,
@@ -791,16 +853,18 @@ SELECT
         WHEN realized_net_margin_pct >= AVG(realized_net_margin_pct) OVER ()
          AND avg_product_rating >= AVG(avg_product_rating) OVER ()
             THEN 'Star Partner'
+
         WHEN realized_net_margin_pct >= AVG(realized_net_margin_pct) OVER ()
          AND avg_product_rating < AVG(avg_product_rating) OVER ()
             THEN 'High Margin - Quality Watch'
+
         WHEN realized_net_margin_pct < AVG(realized_net_margin_pct) OVER ()
          AND avg_product_rating >= AVG(avg_product_rating) OVER ()
             THEN 'High Rating - Renegotiate Cost'
+
         ELSE 'Review / Renegotiate'
     END AS vendor_tier
-FROM vendor_performance
-ORDER BY net_revenue DESC;
+FROM vendor_performance;
 
 
 /* ============================================================================
@@ -849,15 +913,17 @@ Analysis Steps:
 -- ----------------------------------------------------------------------------
 -- Query 6A — SKU-Level Pareto Ranking & Cumulative Profit Contribution
 -- ----------------------------------------------------------------------------
+CREATE OR REPLACE VIEW vw_sku_pareto_abc_analysis AS
+
 WITH sku_metrics AS (
-    -- Langkah 1: Agregasi metrik ke level SKU (1 baris = 1 product_key)
+    -- Langkah 1: Agregasi metrik ke level SKU
     SELECT
-        dpi.product_key         AS product_key,
-        dpi.product_category    AS product_category,
-        dpi.brand               AS brand,
-        SUM(foi.quantity)       AS units_sold,
+        dpi.product_key AS product_key,
+        dpi.product_category AS product_category,
+        dpi.brand AS brand,
+        SUM(foi.quantity) AS units_sold,
         ROUND(SUM(foi.net_sales), 2) AS net_revenue,
-        ROUND(SUM(foi.profit), 2)    AS net_profit
+        ROUND(SUM(foi.profit), 2) AS net_profit
     FROM fact_order_items foi
     INNER JOIN fact_orders fo
         ON fo.order_id = foi.order_id
@@ -869,10 +935,13 @@ WITH sku_metrics AS (
         dpi.product_category,
         dpi.brand
 ),
+
 pareto_analysis AS (
-    -- Langkah 2: Hitung ranking & persentase kumulatif baris demi baris
+    -- Langkah 2: Ranking dan persentase kumulatif
     SELECT
-        ROW_NUMBER() OVER (ORDER BY net_profit DESC) AS sku_rank,
+        ROW_NUMBER() OVER (
+            ORDER BY net_profit DESC
+        ) AS sku_rank,
         product_key,
         product_category,
         brand,
@@ -893,7 +962,8 @@ pareto_analysis AS (
         ) AS cum_profit_pct
     FROM sku_metrics
 )
--- Langkah 3: Klasifikasi ABC-D per SKU
+
+-- Langkah 3: Klasifikasi ABC-D
 SELECT
     sku_rank,
     product_key,
@@ -905,26 +975,29 @@ SELECT
     cum_sku_pct,
     cum_profit_pct,
     CASE
-        WHEN net_profit < 0 THEN 'Class D - Value Destroyers'
-        WHEN cum_profit_pct <= 80.0 THEN 'Class A - Core Drivers (Top 80%)'
-        WHEN cum_profit_pct <= 95.0 THEN 'Class B - Secondary (80-95%)'
+        WHEN net_profit < 0
+            THEN 'Class D - Value Destroyers'
+        WHEN cum_profit_pct <= 80.0
+            THEN 'Class A - Core Drivers (Top 80%)'
+        WHEN cum_profit_pct <= 95.0
+            THEN 'Class B - Secondary (80-95%)'
         ELSE 'Class C - Marginal Tail (95-100%)'
     END AS pareto_class
-FROM pareto_analysis
-ORDER BY sku_rank ASC;
-
+FROM pareto_analysis;
 /* ============================================================================
    QUESTION 6B: SKU Portfolio ABC-D Executive Summary (Pareto 80/20)
    ============================================================================ */
+CREATE OR REPLACE VIEW vw_sku_pareto_portfolio_summary AS
+
 WITH sku_metrics AS (
-    -- Langkah 1: Agregasi metrik ke level SKU (1 baris = 1 product_key)
+    -- Langkah 1: Agregasi metrik ke level SKU
     SELECT
-        dpi.product_key              AS product_key,
-        dpi.product_category         AS product_category,
-        dpi.brand                    AS brand,
-        SUM(foi.quantity)            AS units_sold,
+        dpi.product_key AS product_key,
+        dpi.product_category AS product_category,
+        dpi.brand AS brand,
+        SUM(foi.quantity) AS units_sold,
         ROUND(SUM(foi.net_sales), 2) AS net_revenue,
-        ROUND(SUM(foi.profit), 2)    AS net_profit
+        ROUND(SUM(foi.profit), 2) AS net_profit
     FROM fact_order_items foi
     INNER JOIN fact_orders fo
         ON fo.order_id = foi.order_id
@@ -936,14 +1009,15 @@ WITH sku_metrics AS (
         dpi.product_category,
         dpi.brand
 ),
+
 pareto_analysis AS (
-    -- Langkah 2: Hitung persentase kumulatif laba & simpan total populasi SKU/laba
+    -- Langkah 2: Hitung persentase kumulatif laba
     SELECT
         product_key,
         units_sold,
         net_revenue,
         net_profit,
-        COUNT(*) OVER ()        AS total_skus,
+        COUNT(*) OVER () AS total_skus,
         SUM(net_profit) OVER () AS total_company_profit,
         ROUND(
             SUM(net_profit) OVER (
@@ -954,8 +1028,9 @@ pareto_analysis AS (
         ) AS cum_profit_pct
     FROM sku_metrics
 ),
+
 sku_classified AS (
-    -- Langkah 3: Klasifikasikan tiap SKU ke kelas ABC-D
+    -- Langkah 3: Klasifikasi ABC-D
     SELECT
         product_key,
         units_sold,
@@ -964,28 +1039,32 @@ sku_classified AS (
         total_skus,
         total_company_profit,
         CASE
-            WHEN net_profit < 0 THEN 'Class D - Value Destroyers'
-            WHEN cum_profit_pct <= 80.0 THEN 'Class A - Core Drivers (Top 80%)'
-            WHEN cum_profit_pct <= 95.0 THEN 'Class B - Secondary (80-95%)'
+            WHEN net_profit < 0
+                THEN 'Class D - Value Destroyers'
+            WHEN cum_profit_pct <= 80.0
+                THEN 'Class A - Core Drivers (Top 80%)'
+            WHEN cum_profit_pct <= 95.0
+                THEN 'Class B - Secondary (80-95%)'
             ELSE 'Class C - Marginal Tail (95-100%)'
         END AS pareto_class
     FROM pareto_analysis
 )
--- Langkah 4: Ringkas menjadi 4 baris portofolio eksekutif
+
+-- Langkah 4: Executive portfolio summary
 SELECT
     pareto_class,
-    COUNT(*)                                                                  AS sku_count,
-    ROUND(COUNT(*) * 100.0 / NULLIF(MAX(total_skus), 0), 2)                   AS sku_share_pct,
-    SUM(units_sold)                                                           AS total_units_sold,
-    ROUND(SUM(net_revenue), 2)                                                AS total_revenue,
-    ROUND(SUM(net_profit), 2)                                                 AS total_profit,
-    ROUND(SUM(net_profit) * 100.0 / NULLIF(MAX(total_company_profit), 0), 2)  AS profit_share_pct
+    COUNT(*) AS sku_count,
+    ROUND(
+        COUNT(*) * 100.0 / NULLIF(MAX(total_skus), 0),
+        2
+    ) AS sku_share_pct,
+    SUM(units_sold) AS total_units_sold,
+    ROUND(SUM(net_revenue), 2) AS total_revenue,
+    ROUND(SUM(net_profit), 2) AS total_profit,
+    ROUND(
+        SUM(net_profit) * 100.0
+        / NULLIF(MAX(total_company_profit), 0),
+        2
+    ) AS profit_share_pct
 FROM sku_classified
-GROUP BY pareto_class
-ORDER BY FIELD(
-    pareto_class,
-    'Class A - Core Drivers (Top 80%)',
-    'Class B - Secondary (80-95%)',
-    'Class C - Marginal Tail (95-100%)',
-    'Class D - Value Destroyers'
-);
+GROUP BY pareto_class;
