@@ -668,7 +668,7 @@ FROM discount_cap_summary
 ORDER BY recovery_cap_35 DESC;
 
 /* ============================================================================
-   QUESTION X: Brand & Supplier Scorecard (Volume, Margin & Rating Alignment)
+   QUESTION 5: Brand & Supplier Scorecard (Volume, Margin & Rating Alignment)
    ----------------------------------------------------------------------------
    Business Question:
    How do brand and supplier combinations compare across sales volume, catalog
