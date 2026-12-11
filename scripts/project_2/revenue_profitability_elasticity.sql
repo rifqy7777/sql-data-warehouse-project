@@ -703,4 +703,253 @@ ORDER BY recovery_cap_35 DESC;
    - vendor_tier compares each pair's realized_net_margin_pct and
      avg_product_rating against dataset-wide AVG() OVER() benchmarks.
    ============================================================================ */
+/* ============================================================================
+   QUESTION 5: Brand & Supplier Performance Scorecard (2021-2025)
+   ============================================================================ */
+WITH vendor_metrics AS (
+    SELECT
+        dpi.brand             AS brand,
+        dpi.supplier          AS supplier,
+        dpi.unit_price        AS unit_price,
+        dpi.product_cost      AS product_cost,
+        dpi.product_rating    AS product_rating,
+        foi.quantity          AS unit_sold,
+        foi.net_sales         AS net_sales,
+        foi.profit            AS profit,
+        foi.product_key       AS product_key
+    FROM fact_order_items foi
+    INNER JOIN fact_orders fo
+        ON foi.order_id = fo.order_id
+    INNER JOIN dim_erp_product_info dpi
+        ON dpi.product_key = foi.product_key
+    WHERE fo.order_status = 'Completed'
+),
+vendor_performance AS (
+    SELECT
+        brand,
+        supplier,
+        COUNT(DISTINCT product_key)                                              AS active_skus,
+        SUM(unit_sold)                                                           AS units_sold,
+        ROUND(SUM(net_sales), 2)                                                 AS net_revenue,
+        ROUND(SUM(profit), 2)                                                    AS net_profit,
+        ROUND(AVG(unit_price - product_cost), 2)                                 AS avg_gross_margin_usd,
+        ROUND(AVG((unit_price - product_cost) / NULLIF(unit_price, 0)) * 100, 2) AS avg_gross_margin_pct,
+        ROUND(SUM(profit) / NULLIF(SUM(net_sales), 0) * 100, 2)                  AS realized_net_margin_pct,
+        ROUND(AVG(product_rating), 2)                                            AS avg_product_rating
+    FROM vendor_metrics
+    GROUP BY brand, supplier
+)
+SELECT
+    DENSE_RANK() OVER (ORDER BY net_revenue DESC) AS revenue_rank,
+    brand,
+    supplier,
+    active_skus,
+    units_sold,
+    net_revenue,
+    net_profit,
+    avg_gross_margin_usd,
+    avg_gross_margin_pct,
+    realized_net_margin_pct,
+    avg_product_rating,
+    CASE
+        WHEN realized_net_margin_pct >= AVG(realized_net_margin_pct) OVER ()
+         AND avg_product_rating >= AVG(avg_product_rating) OVER ()
+            THEN 'Star Partner'
+        WHEN realized_net_margin_pct >= AVG(realized_net_margin_pct) OVER ()
+         AND avg_product_rating < AVG(avg_product_rating) OVER ()
+            THEN 'High Margin - Quality Watch'
+        WHEN realized_net_margin_pct < AVG(realized_net_margin_pct) OVER ()
+         AND avg_product_rating >= AVG(avg_product_rating) OVER ()
+            THEN 'High Rating - Renegotiate Cost'
+        ELSE 'Review / Renegotiate'
+    END AS vendor_tier
+FROM vendor_performance
+ORDER BY net_revenue DESC;
 
+
+/* ============================================================================
+   QUESTION 6: Pareto Analysis (80/20 Rule) & SKU Portfolio Rationalization
+   ----------------------------------------------------------------------------
+   Business Question:
+   What percentage of top SKUs drive 80% of net profit (vital few), and how
+   many long-tail SKUs (trivial many / value destroyers) erode overall
+   profitability?
+
+   Analysis Structure:
+   - CTE (sku_metrics)     : Aggregates units sold, net revenue, and net profit
+                            at the (dpi.product_key, dpi.product_category,
+                            dpi.brand) grain.
+   - CTE (sku_pareto)      : Computes rank, cumulative SKU share, and
+                            cumulative profit share using window functions
+                            ordered by net_profit DESC with an explicit
+                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                            frame.
+   - CTE (sku_classified)  : Assigns pareto_class segmentation (Class D first
+                            for negative-profit SKUs, followed by Class A,
+                            Class B, and Class C thresholds).
+   - Outer Query         : Outputs SKU-level Pareto rankings (Query 6A) or
+                            aggregates into an executive portfolio summary
+                            by pareto_class (Query 6B).
+Analysis Steps:
+   - Query 6A : SKU-Level Pareto Ranking & Cumulative Profit Contribution
+                (1 row per product_key, sorted by net_profit DESC)
+   - Query 6B : SKU Portfolio ABC-D Executive Summary (4 portfolio classes:
+                Class A, Class B, Class C, and Class D)
+
+   Methodology Note:
+   - Only orders with 'Completed' status are included so revenue, volume, and
+     profit metrics reflect realized transactions rather than cancelled or
+     returned orders.
+   - Explicit ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW prevents default
+     RANGE peer-grouping behavior on tied net_profit values in MySQL/MariaDB.
+   - Evaluating net_profit < 0 first isolates Class D - Value Destroyers before
+     applying cum_profit_pct thresholds (<= 80.0%, <= 95.0%, and remainder),
+     preventing negative-tail SKUs from distorting Class A/B/C cutoffs even
+     when cumulative profit temporarily exceeds 100% before settling at 100%.
+   - Identical ORDER BY net_profit DESC across ROW_NUMBER() and SUM() window
+     functions keeps cumulative SKU percentage and cumulative profit percentage
+     aligned row by row.
+   ============================================================================ */
+-- ----------------------------------------------------------------------------
+-- Query 6A — SKU-Level Pareto Ranking & Cumulative Profit Contribution
+-- ----------------------------------------------------------------------------
+WITH sku_metrics AS (
+    -- Langkah 1: Agregasi metrik ke level SKU (1 baris = 1 product_key)
+    SELECT
+        dpi.product_key         AS product_key,
+        dpi.product_category    AS product_category,
+        dpi.brand               AS brand,
+        SUM(foi.quantity)       AS units_sold,
+        ROUND(SUM(foi.net_sales), 2) AS net_revenue,
+        ROUND(SUM(foi.profit), 2)    AS net_profit
+    FROM fact_order_items foi
+    INNER JOIN fact_orders fo
+        ON fo.order_id = foi.order_id
+    INNER JOIN dim_erp_product_info dpi
+        ON dpi.product_key = foi.product_key
+    WHERE fo.order_status = 'Completed'
+    GROUP BY
+        dpi.product_key,
+        dpi.product_category,
+        dpi.brand
+),
+pareto_analysis AS (
+    -- Langkah 2: Hitung ranking & persentase kumulatif baris demi baris
+    SELECT
+        ROW_NUMBER() OVER (ORDER BY net_profit DESC) AS sku_rank,
+        product_key,
+        product_category,
+        brand,
+        units_sold,
+        net_revenue,
+        net_profit,
+        ROUND(
+            ROW_NUMBER() OVER (ORDER BY net_profit DESC) * 100.0
+            / COUNT(*) OVER (),
+            2
+        ) AS cum_sku_pct,
+        ROUND(
+            SUM(net_profit) OVER (
+                ORDER BY net_profit DESC
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            ) / NULLIF(SUM(net_profit) OVER (), 0) * 100.0,
+            2
+        ) AS cum_profit_pct
+    FROM sku_metrics
+)
+-- Langkah 3: Klasifikasi ABC-D per SKU
+SELECT
+    sku_rank,
+    product_key,
+    product_category,
+    brand,
+    units_sold,
+    net_revenue,
+    net_profit,
+    cum_sku_pct,
+    cum_profit_pct,
+    CASE
+        WHEN net_profit < 0 THEN 'Class D - Value Destroyers'
+        WHEN cum_profit_pct <= 80.0 THEN 'Class A - Core Drivers (Top 80%)'
+        WHEN cum_profit_pct <= 95.0 THEN 'Class B - Secondary (80-95%)'
+        ELSE 'Class C - Marginal Tail (95-100%)'
+    END AS pareto_class
+FROM pareto_analysis
+ORDER BY sku_rank ASC;
+
+/* ============================================================================
+   QUESTION 6B: SKU Portfolio ABC-D Executive Summary (Pareto 80/20)
+   ============================================================================ */
+WITH sku_metrics AS (
+    -- Langkah 1: Agregasi metrik ke level SKU (1 baris = 1 product_key)
+    SELECT
+        dpi.product_key              AS product_key,
+        dpi.product_category         AS product_category,
+        dpi.brand                    AS brand,
+        SUM(foi.quantity)            AS units_sold,
+        ROUND(SUM(foi.net_sales), 2) AS net_revenue,
+        ROUND(SUM(foi.profit), 2)    AS net_profit
+    FROM fact_order_items foi
+    INNER JOIN fact_orders fo
+        ON fo.order_id = foi.order_id
+    INNER JOIN dim_erp_product_info dpi
+        ON dpi.product_key = foi.product_key
+    WHERE fo.order_status = 'Completed'
+    GROUP BY
+        dpi.product_key,
+        dpi.product_category,
+        dpi.brand
+),
+pareto_analysis AS (
+    -- Langkah 2: Hitung persentase kumulatif laba & simpan total populasi SKU/laba
+    SELECT
+        product_key,
+        units_sold,
+        net_revenue,
+        net_profit,
+        COUNT(*) OVER ()        AS total_skus,
+        SUM(net_profit) OVER () AS total_company_profit,
+        ROUND(
+            SUM(net_profit) OVER (
+                ORDER BY net_profit DESC
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            ) / NULLIF(SUM(net_profit) OVER (), 0) * 100.0,
+            2
+        ) AS cum_profit_pct
+    FROM sku_metrics
+),
+sku_classified AS (
+    -- Langkah 3: Klasifikasikan tiap SKU ke kelas ABC-D
+    SELECT
+        product_key,
+        units_sold,
+        net_revenue,
+        net_profit,
+        total_skus,
+        total_company_profit,
+        CASE
+            WHEN net_profit < 0 THEN 'Class D - Value Destroyers'
+            WHEN cum_profit_pct <= 80.0 THEN 'Class A - Core Drivers (Top 80%)'
+            WHEN cum_profit_pct <= 95.0 THEN 'Class B - Secondary (80-95%)'
+            ELSE 'Class C - Marginal Tail (95-100%)'
+        END AS pareto_class
+    FROM pareto_analysis
+)
+-- Langkah 4: Ringkas menjadi 4 baris portofolio eksekutif
+SELECT
+    pareto_class,
+    COUNT(*)                                                                  AS sku_count,
+    ROUND(COUNT(*) * 100.0 / NULLIF(MAX(total_skus), 0), 2)                   AS sku_share_pct,
+    SUM(units_sold)                                                           AS total_units_sold,
+    ROUND(SUM(net_revenue), 2)                                                AS total_revenue,
+    ROUND(SUM(net_profit), 2)                                                 AS total_profit,
+    ROUND(SUM(net_profit) * 100.0 / NULLIF(MAX(total_company_profit), 0), 2)  AS profit_share_pct
+FROM sku_classified
+GROUP BY pareto_class
+ORDER BY FIELD(
+    pareto_class,
+    'Class A - Core Drivers (Top 80%)',
+    'Class B - Secondary (80-95%)',
+    'Class C - Marginal Tail (95-100%)',
+    'Class D - Value Destroyers'
+);
