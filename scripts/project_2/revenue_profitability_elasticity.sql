@@ -1,3 +1,39 @@
+/* ============================================================================
+Executive KPI Summary & Baseline Benchmark (2021 vs. 2025)
+   ----------------------------------------------------------------------------
+   Business Question:
+   How have core business KPIs—order volume, fulfillment, return rate, net
+   revenue, net profit, profit margin, and average order value (AOV)—changed
+   between the 2021 baseline and 2025?
+
+   Analysis Structure:
+   - CTE (base_orders)     : Joins fact_orders with dim_date and filters to
+                            2021 and 2025 to isolate baseline vs. end-period
+                            order records.
+   - CTE (yearly_metrics)  : Aggregates total orders, completed orders,
+                            realized revenue, realized profit, profit margin,
+                            AOV, fulfillment rate, and return rate by year.
+   - CTE (pivoted_metrics) : Pivots 2021 and 2025 KPI values into a single
+                            comparison row using conditional MAX(CASE WHEN...).
+   - Outer Query           : Unpivots each KPI via UNION ALL into a structured
+                            executive summary table (Metric | 2021 | 2025 |
+                            Growth / Change).
+
+   Methodology Note:
+   - Financial metrics (Total Revenue, Total Profit, Profit Margin %, and AOV)
+     evaluate 'Completed' orders exclusively so top-line and bottom-line figures
+     reflect realized sales rather than cancelled or returned transactions.
+   - Operational rates (Fulfillment Rate % and Return Rate %) use total distinct
+     orders as the denominator to capture end-to-end order lifecycle health.
+   - Volume and currency metrics (Orders, Revenue, Profit, AOV) compute relative
+     percentage growth ((val_2025 - val_2021) / val_2021 * 100), whereas ratio
+     metrics (Profit Margin %, Fulfillment Rate %, Return Rate %) compute
+     absolute percentage-point differences (val_2025 - val_2021) to prevent
+     misleading relative percentage-of-percentage distortions.
+   ============================================================================ */
+/* ============================================================================
+   Executive KPI Summary & Baseline Benchmark (2021 vs. 2025)
+   ============================================================================ */
 WITH base_orders AS (
     SELECT
         dd.year_num AS order_year,
