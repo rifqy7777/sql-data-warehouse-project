@@ -1,7 +1,4 @@
-USE data_warehouse_ecommerce;
-
--- Drop child table first to avoid foreign key constraint conflicts during rebuilds.
-DROP TABLE IF EXISTS silver_order_items;
+USE mendeloop_dw;
 
 -- ============================================================================
 -- Table     : silver_customer_master
@@ -109,12 +106,15 @@ CREATE TABLE silver_sales_transaction (
     quantity                  INT,
     gross_sales               DECIMAL(14, 2),
     discount_amount           DECIMAL(14, 2),
+    effective_discount_pct    DECIMAL(10, 6),
     tax_amount                DECIMAL(14, 2),
     shipping_cost             DECIMAL(14, 2),
     net_sales                 DECIMAL(14, 2),
     product_cost              DECIMAL(14, 2),
     profit                    DECIMAL(14, 2),
     profit_margin_percentage  DECIMAL(6, 2),
+    profit_ex_tax             DECIMAL(14, 2),
+    profit_margin_ex_tax_pct  DECIMAL(6, 2),
     customer_lifetime_value   DECIMAL(14, 2),
     is_repeat_customer        TINYINT(1),
     customer_order_count      INT,
@@ -122,6 +122,7 @@ CREATE TABLE silver_sales_transaction (
     -- 6. Data Quality & Metadata
     dq_profit_status          VARCHAR(20),
     dq_loss_driver            VARCHAR(60),
+    is_order_reconciled       TINYINT(1),
     data_load_dt              DATETIME DEFAULT CURRENT_TIMESTAMP,
 
     PRIMARY KEY (order_id),
@@ -154,7 +155,9 @@ CREATE TABLE silver_order_items (
     net_sales           DECIMAL(12, 2),
     product_cost        DECIMAL(12, 2),
     profit              DECIMAL(12, 2),
+    profit_ex_tax       DECIMAL(12, 2),
     dq_profit_status    VARCHAR(20),
+    is_order_reconciled TINYINT(1),
     dq_loss_driver      VARCHAR(60),
     data_load_dt        DATETIME DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (order_id, product_id, line_item_seq),
