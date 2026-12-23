@@ -1,135 +1,4 @@
 -- ============================================================================
--- STAGE 0: BRONZE PRE-AUDIT & STRUCTURAL FORENSICS (READ-ONLY)
--- Description : Cross-table forensic baseline check executed prior to
---               table-level audits (TABLE 1–4) in bronze layer.
--- Purpose     : Establish dataset scale, key uniqueness, referential
---               integrity, header-vs-order-count gaps, header-vs-item
---               reconciliation collisions, operational status cross-tabs,
---               and currency/FX assumptions before Silver transformation.
--- Scope       :
---   0A. Row counts across all 4 Bronze tables (expected total: 561,860).
---   0B. Primary key duplicates and (order_id, product_id) split-item pairs.
---   0C. Cross-table orphan foreign keys (trimmed join check).
---   0D. Header/order-count gap (birthday paradox / missing header check).
---   0E. Header vs SUM(order_items) reconciliation (matched orders only).
---   0F. Cross-tab of order_status x payment_status x delivery_status.
---   0G. Nominal unit_price and net_sales profiling by currency.
--- ============================================================================
-
--- 0A. Row count check across the 4 Bronze tables (expected total: 561,860)
-SELECT 'bronze_customer_master'   AS table_name, COUNT(*) AS row_cnt FROM bronze_customer_master
-UNION ALL
-SELECT 'bronze_product_catalog',               COUNT(*)            FROM bronze_product_catalog
-UNION ALL
-SELECT 'bronze_sales_transaction',             COUNT(*)            FROM bronze_sales_transaction
-UNION ALL
-SELECT 'bronze_order_items',                   COUNT(*)            FROM bronze_order_items;
-
--- 0B. Primary key & composite key (order_id, product_id) duplicate check
-SELECT 'cust PK dupes' AS check_name, COUNT(*) - COUNT(DISTINCT customer_id) AS issue_cnt
-FROM bronze_customer_master
-UNION ALL
-SELECT 'prod PK dupes', COUNT(*) - COUNT(DISTINCT product_id)
-FROM bronze_product_catalog
-UNION ALL
-SELECT 'tx PK dupes', COUNT(*) - COUNT(DISTINCT order_id)
-FROM bronze_sales_transaction
-UNION ALL
-SELECT 'oi (order_id, product_id) dup pairs', COUNT(*)
-FROM (
-    SELECT order_id, product_id
-    FROM bronze_order_items
-    GROUP BY order_id, product_id
-    HAVING COUNT(*) > 1
-) d; -- Expected: 87 pairs (174 rows)
-
--- 0C. Cross-table orphan foreign key check
-SELECT 'tx.customer_id orphan' AS check_name, COUNT(*) AS orphan_cnt
-FROM bronze_sales_transaction t
-LEFT JOIN bronze_customer_master c ON TRIM(t.customer_id) = TRIM(c.customer_id)
-WHERE c.customer_id IS NULL
-UNION ALL
-SELECT 'oi.order_id orphan', COUNT(*)
-FROM bronze_order_items o
-LEFT JOIN bronze_sales_transaction t ON TRIM(o.order_id) = TRIM(t.order_id)
-WHERE t.order_id IS NULL
-UNION ALL
-SELECT 'oi.product_id orphan', COUNT(*)
-FROM bronze_order_items o
-LEFT JOIN bronze_product_catalog p ON TRIM(o.product_id) = TRIM(p.product_id)
-WHERE p.product_id IS NULL;
-
--- 0D. Birthday paradox / missing header check via SUM(customer_order_count)
-SELECT
-    SUM(cust_reported_cnt)                   AS reported_total_orders, -- Expected: 149,961
-    SUM(actual_cnt)                          AS actual_tx_orders,      -- Expected: 138,116
-    SUM(cust_reported_cnt) - SUM(actual_cnt) AS missing_header_gap,   -- Expected: 11,845
-    SUM(CASE WHEN cust_reported_cnt > actual_cnt THEN 1 ELSE 0 END) AS affected_customers -- 9,424
-FROM (
-    SELECT
-        customer_id,
-        MAX(CAST(NULLIF(TRIM(CAST(customer_order_count AS CHAR)), '') AS UNSIGNED)) AS cust_reported_cnt,
-        COUNT(*) AS actual_cnt
-    FROM bronze_sales_transaction
-    GROUP BY customer_id
-) s;
-
--- 0E. Header vs SUM(order_items) reconciliation in Bronze (matched orders only)
-SELECT
-    CASE
-        WHEN CAST(NULLIF(TRIM(CAST(t.quantity AS CHAR)), '') AS SIGNED) = o.sum_qty
-         AND ABS(
-                CAST(NULLIF(TRIM(CAST(t.net_sales AS CHAR)), '') AS DECIMAL(14,2)) - o.sum_net
-            ) <= 0.02
-        THEN 'RECONCILED'
-        ELSE 'COLLISION_MISMATCH'
-    END AS recon_status,
-    COUNT(*) AS order_cnt,
-    ROUND(SUM(CAST(NULLIF(TRIM(CAST(t.gross_sales AS CHAR)), '') AS DECIMAL(14,2))), 2) AS sum_gross_tx,
-    ROUND(SUM(o.sum_gross), 2) AS sum_gross_oi,
-    ROUND(SUM(o.sum_gross - CAST(NULLIF(TRIM(CAST(t.gross_sales AS CHAR)), '') AS DECIMAL(14,2))), 2) AS diff_gross_oi_minus_tx,
-    ROUND(SUM(o.sum_prof - CAST(NULLIF(TRIM(CAST(t.profit AS CHAR)), '') AS DECIMAL(14,2))), 2) AS diff_profit_oi_minus_tx
-FROM bronze_sales_transaction t
-JOIN (
-    SELECT
-        order_id,
-        SUM(CAST(NULLIF(TRIM(CAST(quantity AS CHAR)), '') AS SIGNED)) AS sum_qty,
-        SUM(CAST(NULLIF(TRIM(CAST(gross_sales AS CHAR)), '') AS DECIMAL(14,2))) AS sum_gross,
-        SUM(CAST(NULLIF(TRIM(CAST(net_sales AS CHAR)), '') AS DECIMAL(14,2))) AS sum_net,
-        SUM(CAST(NULLIF(TRIM(CAST(profit AS CHAR)), '') AS DECIMAL(14,2))) AS sum_prof
-    FROM bronze_order_items
-    GROUP BY order_id
-) o ON TRIM(t.order_id) = TRIM(o.order_id)
-GROUP BY recon_status;
--- Expected: RECONCILED = 126,890 ($0.00 diff) | COLLISION_MISMATCH = 11,226 (+$16.38M gross)
-
--- 0F. Cross-tab of order_status x payment_status x delivery_status
-SELECT
-    order_status,
-    payment_status,
-    delivery_status,
-    COUNT(*) AS order_cnt,
-    SUM(CASE WHEN NULLIF(TRIM(CAST(delivery_days AS CHAR)), '') IS NULL THEN 1 ELSE 0 END) AS null_delivery_days,
-    SUM(CASE WHEN NULLIF(TRIM(CAST(return_status AS CHAR)), '') IS NOT NULL THEN 1 ELSE 0 END) AS has_return_status
-FROM bronze_sales_transaction
-GROUP BY order_status, payment_status, delivery_status
-ORDER BY order_status, payment_status, delivery_status;
-
--- 0G. Nominal unit_price and net_sales profiling by currency (synthetic FX verification)
-SELECT
-    t.currency,
-    COUNT(*) AS item_rows,
-    ROUND(AVG(CAST(NULLIF(TRIM(CAST(o.unit_price AS CHAR)), '') AS DECIMAL(12,2))), 2) AS avg_unit_price,
-    ROUND(AVG(CAST(NULLIF(TRIM(CAST(o.net_sales AS CHAR)), '') AS DECIMAL(12,2))), 2) AS avg_line_net_sales
-FROM bronze_order_items o
-JOIN bronze_sales_transaction t ON TRIM(o.order_id) = TRIM(t.order_id)
-GROUP BY t.currency
-ORDER BY item_rows DESC;
-
-
-
-
--- ============================================================================
 -- TABLE 1: BRONZE_CUSTOMER_MASTER (DATA QUALITY CHECK)
 -- Description : Initial data quality audit on the customer master table.
 -- Purpose     : Check primary key uniqueness, NULL/empty values, leading/trailing
@@ -178,6 +47,29 @@ HAVING customer_id IS NULL
 -- Status      : Duplicate customer_name 'Donna Miller' found, but further inspection
 --               confirmed it is only a shared name with distinct customer_id and attributes.
 -- ----------------------------------------------------------------------------
+SELECT
+    customer_name,
+    COUNT(DISTINCT customer_id) AS total_customers,
+    GROUP_CONCAT(DISTINCT customer_id SEPARATOR ' | ') AS customer_ids,
+    CASE
+        WHEN customer_name IS NULL THEN 'NULL Value'
+        WHEN TRIM(customer_name) = '' THEN 'Empty String'
+        WHEN customer_name <> TRIM(customer_name) THEN 'Has Leading/Trailing Space'
+        WHEN COUNT(DISTINCT customer_id) > 1 THEN 'Shared Name (Distinct IDs)'
+        ELSE 'Clean'
+    END AS status_check
+FROM bronze_customer_master
+GROUP BY customer_name
+HAVING customer_name IS NULL
+    OR TRIM(customer_name) = ''
+    OR customer_name <> TRIM(customer_name)
+    OR COUNT(DISTINCT customer_id) > 1
+ORDER BY total_customers DESC, customer_name;
+
+SELECT *
+FROM bronze_customer_master
+WHERE customer_name = 'Donna Miller';
+
 
 SELECT
     customer_id,
@@ -1150,7 +1042,15 @@ SELECT DISTINCT
 FROM bronze_sales_transaction
 ORDER BY marketing_channel;
 
--- h. loyality_points_earned
+-- h. campaign name
+SELECT
+    campaign_name,
+    COUNT(*) AS total_rows
+FROM bronze_sales_transaction
+GROUP BY campaign_name
+ORDER BY total_rows DESC;
+
+-- i. loyality_points_earned
 SELECT
     DISTINCT loyalty_points_earned,
     loyalty_points_redeemed,
@@ -1160,7 +1060,7 @@ WHERE loyalty_points_earned < 0 AND loyalty_points_redeemed < 0
 GROUP BY loyalty_points_earned, loyalty_points_redeemed
 ORDER BY total_rows DESC;
 
--- i. customer_lifetime_value
+-- j. customer_lifetime_value
 SELECT
     customer_lifetime_value,
     is_repeat_customer,
@@ -1212,6 +1112,7 @@ FROM bronze_sales_transaction;
 --          Dragged Profit Negative (93 rows; avg profit -13.36), and Other Margin
 --          Compression (1 rows; avg profit -149.49). The 426 formula-mismatch rows
 --          require sample inspection in Phase 3 to verify the underlying profit formula.
+
 SELECT
     CASE
         WHEN discount_amount > (gross_sales * 0.50) THEN 'Heavy Discount (>50%)'
@@ -1223,7 +1124,8 @@ SELECT
     COUNT(*) AS total_rows,
     ROUND(MIN(profit), 2) AS worst_profit,
     ROUND(AVG(profit), 2) AS avg_profit,
-    ROUND(AVG(discount_amount) * 100, 2) AS avg_discount_amt
+	ROUND(AVG(discount_amount), 2) AS avg_discount_amt,
+    ROUND(AVG(discount_amount / NULLIF(gross_sales, 0)) * 100, 2) AS avg_discount_pct
 FROM bronze_sales_transaction
 WHERE profit < 0
 GROUP BY loss_driver
@@ -1264,6 +1166,7 @@ LIMIT 15;
 --          Profit matches net_sales - product_cost - shipping_cost
 --          (with shipping_cost = 0.00), driven by discount_amount (2294.68)
 --          pushing net_sales below product_cost. Safe to retain in Silver.
+
 
 SELECT
     order_id,
@@ -1310,8 +1213,162 @@ SELECT
     ROUND(SUM(profit), 2) AS total_profit_impact,
     ROUND(MIN(profit), 2) AS worst_profit,
     ROUND(AVG(profit), 2) AS avg_profit,
-    ROUND(AVG(discount_amount) * 100, 2) AS avg_discount_amt
+	ROUND(AVG(discount_amount), 2) AS avg_discount_amt,
+    ROUND(AVG(discount_amount / NULLIF(gross_sales, 0)) * 100, 2) AS avg_discount_pct
 FROM bronze_sales_transaction
 WHERE profit < 0
 GROUP BY loss_driver
 ORDER BY total_rows DESC;
+
+
+-- ============================================================================
+-- TABLE 5: CROSS-TABLE & BUSINESS LOGIC CHECKS
+-- Description : Referential integrity, order reconciliation, tax-inclusive
+--               profit verification, and business-rule consistency checks.
+-- Purpose     : Validate foreign key readiness before Silver load and document
+--               structural anomalies affecting Silver flags and Gold metrics.
+-- ============================================================================
+
+-- ----------------------------------------------------------------------------
+-- I. FOREIGN KEY / REFERENTIAL INTEGRITY CHECKS
+-- Status      : Clean (0 orphan rows across all three relationships).
+-- ----------------------------------------------------------------------------
+SELECT 'sales_transaction -> customer_master' AS relation_check, COUNT(*) AS orphan_rows
+FROM bronze_sales_transaction st
+LEFT JOIN bronze_customer_master cm ON st.customer_id = cm.customer_id
+WHERE cm.customer_id IS NULL
+UNION ALL
+SELECT 'order_items -> sales_transaction', COUNT(*)
+FROM bronze_order_items oi
+LEFT JOIN bronze_sales_transaction st ON oi.order_id = st.order_id
+WHERE st.order_id IS NULL
+UNION ALL
+SELECT 'order_items -> product_catalog', COUNT(*)
+FROM bronze_order_items oi
+LEFT JOIN bronze_product_catalog pc ON oi.product_id = pc.product_id
+WHERE pc.product_id IS NULL;
+
+-- ----------------------------------------------------------------------------
+-- II. EXACT DUPLICATE & ORDER RECONCILIATION (sales_transaction vs order_items)
+-- Status      : 0 exact duplicate rows in bronze_order_items. Order reconciliation
+--               shows 126,890 matched orders and 11,226 mismatched orders
+--               (all 86 duplicate (order_id, product_id) orders sit inside the
+--               mismatched group). Requires is_order_reconciled flag in Silver.
+-- ----------------------------------------------------------------------------
+SELECT
+    order_id, product_id, quantity, unit_price,
+    discount_percentage, discount_amount, gross_sales,
+    tax_amount, shipping_cost, net_sales, product_cost, profit,
+    COUNT(*) AS total_rows
+FROM bronze_order_items
+GROUP BY
+    order_id, product_id, quantity, unit_price,
+    discount_percentage, discount_amount, gross_sales,
+    tax_amount, shipping_cost, net_sales, product_cost, profit
+HAVING COUNT(*) > 1;
+
+SELECT
+    COUNT(*) AS total_orders,
+    SUM(CASE WHEN oi.order_id IS NULL THEN 1 ELSE 0 END) AS missing_in_order_items,
+    SUM(CASE WHEN st.quantity <> oi.oi_qty OR ABS(st.net_sales - oi.oi_net_sales) > 0.02 THEN 1 ELSE 0 END) AS mismatched_orders
+FROM bronze_sales_transaction st
+LEFT JOIN (
+    SELECT
+        order_id,
+        SUM(quantity) AS oi_qty,
+        SUM(net_sales) AS oi_net_sales
+    FROM bronze_order_items
+    GROUP BY order_id
+) oi ON st.order_id = oi.order_id;
+
+-- ----------------------------------------------------------------------------
+-- III. FORMULA CONSISTENCY & TAX-INCLUSIVE PROFIT CHECK
+-- Status      : 0 formula deviations (> 0.02) on net_sales and profit in both
+--               tables. Confirmed profit = gross_sales - discount_amount +
+--               tax_amount - product_cost (tax is included as revenue).
+--               Excluding tax increases negative-profit rows from 1,296 to
+--               2,530 (sales_transaction) and from 5,426 to 9,551 (order_items).
+-- ----------------------------------------------------------------------------
+SELECT
+    'bronze_sales_transaction' AS table_name,
+    SUM(CASE WHEN ABS(net_sales - (gross_sales - discount_amount + tax_amount + shipping_cost)) > 0.02 THEN 1 ELSE 0 END) AS net_sales_diff,
+    SUM(CASE WHEN ABS(profit - (gross_sales - discount_amount + tax_amount - product_cost)) > 0.01 THEN 1 ELSE 0 END) AS profit_tax_incl_diff,
+    SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END) AS neg_profit_reported,
+    SUM(CASE WHEN (gross_sales - discount_amount - product_cost) < 0 THEN 1 ELSE 0 END) AS neg_profit_ex_tax
+FROM bronze_sales_transaction
+UNION ALL
+SELECT
+    'bronze_order_items',
+    SUM(CASE WHEN ABS(net_sales - (gross_sales - discount_amount + tax_amount + shipping_cost)) > 0.02 THEN 1 ELSE 0 END),
+    SUM(CASE WHEN ABS(profit - (gross_sales - discount_amount + tax_amount - product_cost)) > 0.01 THEN 1 ELSE 0 END),
+    SUM(CASE WHEN profit < 0 THEN 1 ELSE 0 END),
+    SUM(CASE WHEN (gross_sales - discount_amount - product_cost) < 0 THEN 1 ELSE 0 END)
+FROM bronze_order_items;
+
+-- ----------------------------------------------------------------------------
+-- IV. BUSINESS LOGIC CONSISTENCY CHECKS
+-- Status      :
+--   - Catalog match (order_items vs product_catalog): 0 price/cost mismatches.
+--   - Retention drift: 52,278 rows (9,424 customers) have customer_order_count
+--     mismatching actual row counts (gap: 11,845 orders); 190 rows mismatch
+--     is_repeat_customer. Recompute retention metrics in Gold instead.
+--   - Status mismatch: Completed+Pending (11,306), Pending+Paid (1,997),
+--     Pending+Failed (2,031).
+--   - Coupon vs discount: 3,628 rows have coupon_code with discount=0; 96,266
+--     rows have discount>0 with NULL coupon_code.
+--   - Cancelled/Returned discounts: 0 in sales_transaction, but 1,624 Cancelled
+--     and 1,857 Returned rows still carry discount_amount > 0 in order_items.
+-- ----------------------------------------------------------------------------
+
+-- a. order_items price & cost vs product_catalog
+SELECT
+    SUM(CASE WHEN ABS(oi.unit_price - pc.unit_price) > 0.01 THEN 1 ELSE 0 END) AS unit_price_mismatch,
+    SUM(CASE WHEN ABS(oi.product_cost - (pc.product_cost * oi.quantity)) > 0.01 THEN 1 ELSE 0 END) AS product_cost_mismatch
+FROM bronze_order_items oi
+JOIN bronze_product_catalog pc ON oi.product_id = pc.product_id;
+
+-- b. customer_order_count & is_repeat_customer vs actual order count
+SELECT
+    SUM(CASE WHEN st.customer_order_count <> act.actual_orders THEN 1 ELSE 0 END) AS order_count_mismatch_rows,
+    SUM(CASE WHEN st.is_repeat_customer <> (CASE WHEN act.actual_orders > 1 THEN 1 ELSE 0 END) THEN 1 ELSE 0 END) AS repeat_flag_mismatch_rows,
+    COUNT(DISTINCT CASE WHEN st.customer_order_count > act.actual_orders THEN st.customer_id END) AS affected_customers
+FROM bronze_sales_transaction st
+JOIN (
+    SELECT customer_id, COUNT(*) AS actual_orders
+    FROM bronze_sales_transaction
+    GROUP BY customer_id
+) act ON st.customer_id = act.customer_id;
+
+-- c. order_status vs payment_status cross-tab check
+SELECT
+    order_status,
+    payment_status,
+    COUNT(*) AS total_rows
+FROM bronze_sales_transaction
+GROUP BY order_status, payment_status
+ORDER BY order_status, payment_status;
+
+-- d. coupon_code vs discount_amount
+SELECT
+    SUM(CASE WHEN coupon_code IS NOT NULL AND discount_amount = 0 THEN 1 ELSE 0 END) AS coupon_with_zero_discount,
+    SUM(CASE WHEN coupon_code IS NULL AND discount_amount > 0 THEN 1 ELSE 0 END) AS discount_without_coupon
+FROM bronze_sales_transaction;
+
+-- e. Discount > 0 on Cancelled / Returned orders (header vs line items)
+SELECT
+    'bronze_sales_transaction' AS table_name,
+    order_status,
+    COUNT(*) AS rows_with_discount
+FROM bronze_sales_transaction
+WHERE order_status IN ('Cancelled', 'Returned') AND discount_amount > 0
+GROUP BY order_status
+UNION ALL
+SELECT
+    'bronze_order_items',
+    st.order_status,
+    COUNT(*)
+FROM bronze_order_items oi
+JOIN bronze_sales_transaction st ON oi.order_id = st.order_id
+WHERE st.order_status IN ('Cancelled', 'Returned') AND oi.discount_amount > 0
+GROUP BY st.order_status;
+
