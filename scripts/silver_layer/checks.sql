@@ -70,27 +70,6 @@ SELECT *
 FROM bronze_customer_master
 WHERE customer_name = 'Donna Miller';
 
-
-SELECT
-    customer_id,
-    customer_name,
-    CASE
-        WHEN customer_name IS NULL THEN 'NULL Value'
-        WHEN TRIM(customer_name) = '' THEN 'Empty String'
-        WHEN customer_name <> TRIM(customer_name) THEN 'Has Leading/Trailing Space'
-        WHEN COUNT(DISTINCT customer_name) > 1 THEN 'Duplicated'
-        ELSE 'Clean'
-    END AS status_cek
-FROM bronze_customer_master
-HAVING COUNT(DISTINCT customer_id) > 1
-    OR TRIM(customer_name) = ''
-    OR customer_name <> TRIM(customer_name);
-
-SELECT *
-FROM bronze_customer_master
-WHERE customer_name = 'Donna Miller'
-
-
 -- ----------------------------------------------------------------------------
 -- III. CHECK CATEGORICAL & LOCATION COLUMNS
 --      (gender, segment, city, state, country, region, postal_code)
