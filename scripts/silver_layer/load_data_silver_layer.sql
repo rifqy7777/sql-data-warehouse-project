@@ -1,3 +1,5 @@
+USE mendeloop_dw;
+
 DELIMITER //
 
 DROP PROCEDURE IF EXISTS sp_load_silver_layer //
@@ -8,22 +10,15 @@ BEGIN
     DECLARE v_end_time DATETIME(6);
     DECLARE v_batch_start DATETIME(6);
     DECLARE v_batch_end DATETIME(6);
-    DECLARE v_err_no INT;
-    DECLARE v_err_msg VARCHAR(512);
-    DECLARE v_signal_msg VARCHAR(128);
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
-        GET STACKED DIAGNOSTICS CONDITION 1
-            v_err_no = MYSQL_ERRNO,
-            v_err_msg = MESSAGE_TEXT;
         SET FOREIGN_KEY_CHECKS = 1;
-        SET v_signal_msg = LEFT(COALESCE(v_err_msg, 'Error occurred during loading Silver layer'), 128);
         SELECT '==========================================' AS log_msg;
         SELECT 'ERROR OCCURRED DURING LOADING SILVER LAYER' AS log_msg;
-        SELECT CONCAT('   - Error ', COALESCE(v_err_no, 0), ': ', COALESCE(v_err_msg, 'Unknown error')) AS log_msg;
+        SELECT '   - Execution aborted; check MariaDB error log or SHOW WARNINGS.' AS log_msg;
         SELECT '==========================================' AS log_msg;
-        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_signal_msg;
+        RESIGNAL;
     END;
 
     SET v_batch_start = NOW(6);
@@ -31,9 +26,8 @@ BEGIN
     SELECT 'Loading Silver Layer' AS log_msg;
     SELECT '================================================' AS log_msg;
 
-
-    -- Truncate all Silver tables up front (child-first order) with FK checks
-    -- temporarily disabled to avoid MySQL Error 1701 on parent tables.
+    -- Truncate Silver tables child-first with FK checks temporarily disabled
+    -- to avoid lock/order errors on parent tables during full reloads.
     SET FOREIGN_KEY_CHECKS = 0;
     SELECT '>> Truncating Silver Tables (child-first order)' AS log_msg;
     TRUNCATE TABLE silver_order_items;
@@ -43,13 +37,7 @@ BEGIN
     SET FOREIGN_KEY_CHECKS = 1;
 
     -- ========================================================================
-    -- Table     : silver_product_catalog
-    -- Objective : Load product catalog data from Bronze to Silver layer in a
-    --             clean, standardized state for downstream analysis/Gold.
-    -- Changes   : Trimmed text whitespace (TRIM), filtered out blank/NULL
-    --             product_id values, standardized rounding on price, cost,
-    --             and rating (COALESCE & ROUND), deduplicated per product_id
-    --             (ROW_NUMBER), and added the data_load_dt column.
+    -- 1. silver_product_catalog
     -- ========================================================================
     SET v_start_time = NOW(6);
     SELECT '>> Inserting Data Into: silver_product_catalog' AS log_msg;
@@ -103,13 +91,7 @@ BEGIN
     SELECT '>> -------------' AS log_msg;
 
     -- ========================================================================
-    -- Table     : silver_customer_master
-    -- Objective : Load customer master data from Bronze to Silver layer while
-    --             preserving entity uniqueness per customer_id.
-    -- Changes   : Trimmed extra whitespace on text attributes and postal codes
-    --             (TRIM), filtered out blank/NULL customer_id values,
-    --             deduplicated per customer_id (ROW_NUMBER), and added the
-    --             data_load_dt column.
+    -- 2. silver_customer_master
     -- ========================================================================
     SET v_start_time = NOW(6);
     SELECT '>> Inserting Data Into: silver_customer_master' AS log_msg;
@@ -169,14 +151,7 @@ BEGIN
     SELECT '>> -------------' AS log_msg;
 
     -- ========================================================================
-    -- Table     : silver_sales_transaction
-    -- Objective : Load sales transaction data from Bronze to Silver layer with
-    --             standardized data types and profit data quality checks.
-    -- Changes   : Filtered out blank/NULL order_id values, trimmed text and
-    --             uppercased currency codes, converted empty strings to NULL on
-    --             optional fields, standardized numeric/boolean types
-    --             (is_repeat_customer), and added data_load_dt,
-    --             dq_profit_status, and dq_loss_driver columns.
+    -- 3. silver_sales_transaction
     -- ========================================================================
     SET v_start_time = NOW(6);
     SELECT '>> Inserting Data Into: silver_sales_transaction' AS log_msg;
@@ -282,8 +257,7 @@ BEGIN
             ROUND(COALESCE(profit_margin_percentage, 0), 2) AS profit_margin_percentage,
             ROUND(COALESCE(customer_lifetime_value, 0), 2) AS customer_lifetime_value,
             CASE
-                WHEN UPPER(TRIM(CAST(is_repeat_customer AS CHAR)))
-                     IN ('1', 'TRUE', 'YES') THEN 1
+                WHEN UPPER(TRIM(CAST(is_repeat_customer AS CHAR))) IN ('1', 'TRUE', 'YES') THEN 1
                 ELSE 0
             END AS is_repeat_customer,
             CAST(COALESCE(customer_order_count, 0) AS SIGNED) AS customer_order_count
@@ -333,12 +307,9 @@ BEGIN
         SELECT
             *,
             CASE
-                WHEN profit >= 0
-                    THEN 'Non-Negative Profit'
-                WHEN dq_profit_status = 'FORMULA_ANOMALY'
-                    THEN 'Formula Mismatch / Anomaly'
-                WHEN net_sales - product_cost >= 0 AND profit < 0
-                    THEN 'Shipping/Tax Dragged Profit Negative'
+                WHEN profit >= 0 THEN 'Non-Negative Profit'
+                WHEN dq_profit_status = 'FORMULA_ANOMALY' THEN 'Formula Mismatch / Anomaly'
+                WHEN net_sales - product_cost >= 0 AND profit < 0 THEN 'Shipping/Tax Dragged Profit Negative'
                 ELSE 'Valid Margin Compression'
             END AS dq_loss_driver
         FROM classified_sales
@@ -404,14 +375,7 @@ BEGIN
     SELECT '>> -------------' AS log_msg;
 
     -- ========================================================================
-    -- Table     : silver_order_items
-    -- Objective : Load order line-item data from Bronze to Silver layer with
-    --             item sequencing, numeric rounding, and profit DQ flags.
-    -- Changes   : Filtered out blank/NULL order_id and product_id values,
-    --             generated line_item_seq (ROW_NUMBER), standardized integer
-    --             types and decimal rounding on price, discount, cost, and
-    --             profit, and added data_load_dt, dq_profit_status, and
-    --             dq_loss_driver columns.
+    -- 4. silver_order_items
     -- ========================================================================
     SET v_start_time = NOW(6);
     SELECT '>> Inserting Data Into: silver_order_items' AS log_msg;
@@ -484,12 +448,9 @@ BEGIN
         SELECT
             *,
             CASE
-                WHEN profit >= 0
-                    THEN 'Non-Negative Profit'
-                WHEN dq_profit_status = 'FORMULA_ANOMALY'
-                    THEN 'Formula Mismatch / Anomaly'
-                WHEN net_sales - product_cost >= 0 AND profit < 0
-                    THEN 'Shipping/Tax Dragged Profit Negative'
+                WHEN profit >= 0 THEN 'Non-Negative Profit'
+                WHEN dq_profit_status = 'FORMULA_ANOMALY' THEN 'Formula Mismatch / Anomaly'
+                WHEN net_sales - product_cost >= 0 AND profit < 0 THEN 'Shipping/Tax Dragged Profit Negative'
                 ELSE 'Valid Margin Compression'
             END AS dq_loss_driver
         FROM classified_sales
@@ -530,8 +491,6 @@ DELIMITER ;
 
 -- ============================================================================
 -- EXECUTION & LOAD VERIFICATION
--- Description : Run the Silver load procedure and check row counts across
---               each Silver table after completion.
 -- ============================================================================
 CALL sp_load_silver_layer();
 
@@ -542,3 +501,19 @@ UNION ALL
 SELECT 'silver_sales_transaction', COUNT(*) FROM silver_sales_transaction
 UNION ALL
 SELECT 'silver_order_items', COUNT(*) FROM silver_order_items;
+
+SELECT
+    'silver_sales_transaction' AS table_name,
+    SUM(CASE WHEN is_order_reconciled = 1 THEN 1 ELSE 0 END) AS reconciled_rows,
+    SUM(CASE WHEN is_order_reconciled = 0 THEN 1 ELSE 0 END) AS unreconciled_rows,
+    SUM(CASE WHEN profit_ex_tax < 0 THEN 1 ELSE 0 END) AS neg_profit_ex_tax_rows,
+    SUM(CASE WHEN dq_profit_status = 'FORMULA_ANOMALY' THEN 1 ELSE 0 END) AS formula_anomaly_rows
+FROM silver_sales_transaction
+UNION ALL
+SELECT
+    'silver_order_items',
+    SUM(CASE WHEN is_order_reconciled = 1 THEN 1 ELSE 0 END),
+    SUM(CASE WHEN is_order_reconciled = 0 THEN 1 ELSE 0 END),
+    SUM(CASE WHEN profit_ex_tax < 0 THEN 1 ELSE 0 END),
+    SUM(CASE WHEN dq_profit_status = 'FORMULA_ANOMALY' THEN 1 ELSE 0 END)
+FROM silver_order_items;
