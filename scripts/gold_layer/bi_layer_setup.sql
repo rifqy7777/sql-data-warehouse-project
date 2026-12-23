@@ -4,10 +4,10 @@
 -- Purpose : Isolate Power BI / Looker Studio from Bronze & Silver tables by
 --           exposing a dedicated BI database containing ONLY audited Gold
 --           dimensions, facts, reconciled views, and optional Looker flat views.
--- Before running (Find & Replace all occurrences):
---   1. `your_new_dw_database` -> your actual Gold Data Warehouse DB name
---   2. `your_bi_database`     -> desired BI database name (e.g. mendeloop_bi)
---   3. `STRONG_PASSWORD_HERE` -> replace in the bi_reader CREATE USER block
+-- Before running:
+--   1. Gold Data Warehouse DB : mendeloop_dw
+--   2. BI Serving Layer DB    : mendeloop_bi
+--   3. Replace `STRONG_PASSWORD_HERE` in Section 4 if enabling `bi_reader`
 -- Modeling guidance:
 --   - Power BI      : Connect to the Star Schema views (Section 1 & 2:
 --                     vw_dim_* + vw_fact_*_reconciled or vw_fact_*_all).
@@ -18,14 +18,14 @@
 --                     wide views to prevent double counting.
 -- Security note:
 --   All views use SQL SECURITY DEFINER, so `bi_reader` ONLY needs SELECT on
---   `your_bi_database.*` and has ZERO visibility into Bronze or Silver tables.
+--   `mendeloop_bi.*` and has ZERO visibility into Bronze or Silver tables.
 -- ============================================================================
 
-CREATE DATABASE IF NOT EXISTS your_bi_database
+CREATE DATABASE IF NOT EXISTS mendeloop_bi
     CHARACTER SET utf8mb4
     COLLATE utf8mb4_0900_ai_ci;
 
-USE your_bi_database;
+USE mendeloop_bi;
 
 
 -- ============================================================================
@@ -53,7 +53,7 @@ SELECT
     customer_order_count,
     completed_order_count,
     data_load_dt
-FROM your_new_dw_database.dim_crm_customer_info;
+FROM mendeloop_dw.dim_crm_customer_info;
 
 -- 1b. Product Dimension
 CREATE OR REPLACE SQL SECURITY DEFINER VIEW vw_dim_product AS
@@ -69,7 +69,7 @@ SELECT
     product_cost,
     product_rating,
     data_load_dt
-FROM your_new_dw_database.dim_erp_product_info;
+FROM mendeloop_dw.dim_erp_product_info;
 
 -- 1c. Channel & Payment Dimension
 CREATE OR REPLACE SQL SECURITY DEFINER VIEW vw_dim_channel_payment AS
@@ -80,7 +80,7 @@ SELECT
     payment_status,
     currency,
     data_load_dt
-FROM your_new_dw_database.dim_erp_channel_payment;
+FROM mendeloop_dw.dim_erp_channel_payment;
 
 -- 1d. Logistics & Return Dimension
 CREATE OR REPLACE SQL SECURITY DEFINER VIEW vw_dim_logistics AS
@@ -92,7 +92,7 @@ SELECT
     return_status,
     return_reason,
     data_load_dt
-FROM your_new_dw_database.dim_erp_logistics;
+FROM mendeloop_dw.dim_erp_logistics;
 
 -- 1e. Marketing & Promo Dimension
 CREATE OR REPLACE SQL SECURITY DEFINER VIEW vw_dim_marketing_promo AS
@@ -103,7 +103,7 @@ SELECT
     coupon_code,
     has_coupon,
     data_load_dt
-FROM your_new_dw_database.dim_crm_marketing_promo;
+FROM mendeloop_dw.dim_crm_marketing_promo;
 
 -- 1f. Date Dimension (+ BI time-intelligence label helpers)
 CREATE OR REPLACE SQL SECURITY DEFINER VIEW vw_dim_date AS
@@ -121,7 +121,7 @@ SELECT
     day_name,
     is_weekend,
     data_load_dt
-FROM your_new_dw_database.dim_date;
+FROM mendeloop_dw.dim_date;
 
 -- 1g. Time Dimension
 CREATE OR REPLACE SQL SECURITY DEFINER VIEW vw_dim_time AS
@@ -132,7 +132,7 @@ SELECT
     minute_num,
     time_bucket,
     data_load_dt
-FROM your_new_dw_database.dim_time;
+FROM mendeloop_dw.dim_time;
 
 
 -- ============================================================================
@@ -186,7 +186,7 @@ SELECT
     review_sentiment,
     customer_review,
     data_load_dt
-FROM your_new_dw_database.fact_orders;
+FROM mendeloop_dw.fact_orders;
 
 -- 2b. Reconciled Orders ONLY (126,890 rows — strict 0.00 header-item parity)
 CREATE OR REPLACE SQL SECURITY DEFINER VIEW vw_fact_orders_reconciled AS
@@ -221,8 +221,8 @@ SELECT
     foi.dq_loss_driver,
     foi.is_order_reconciled,
     foi.data_load_dt
-FROM your_new_dw_database.fact_order_items AS foi
-JOIN your_new_dw_database.fact_orders AS fo
+FROM mendeloop_dw.fact_order_items AS foi
+JOIN mendeloop_dw.fact_orders AS fo
   ON foi.order_id = fo.order_id;
 
 -- 2d. Reconciled Order Items ONLY (336,313 rows — strict 0.00 header-item parity)
@@ -369,7 +369,7 @@ JOIN vw_dim_product AS dp          ON foi.product_key = dp.product_key
 JOIN vw_dim_date AS dd             ON foi.date_key = dd.date_key
 JOIN vw_dim_customer AS dc         ON foi.customer_key = dc.customer_key
 JOIN vw_dim_marketing_promo AS dmp ON foi.promo_key = dmp.promo_key
-JOIN your_new_dw_database.fact_orders AS fo ON foi.order_id = fo.order_id
+JOIN mendeloop_dw.fact_orders AS fo ON foi.order_id = fo.order_id
 JOIN vw_dim_channel_payment AS dcp ON fo.channel_payment_key = dcp.channel_payment_key;
 
 
@@ -383,10 +383,10 @@ JOIN vw_dim_channel_payment AS dcp ON fo.channel_payment_key = dcp.channel_payme
 CREATE USER IF NOT EXISTS 'bi_reader'@'localhost'
     IDENTIFIED BY 'STRONG_PASSWORD_HERE';
 
-GRANT SELECT ON your_bi_database.* TO 'bi_reader'@'localhost';
+GRANT SELECT ON mendeloop_bi.* TO 'bi_reader'@'localhost';
 FLUSH PRIVILEGES;
 
--- Verify least-privilege grants (should show ONLY SELECT on your_bi_database.*)
+-- Verify least-privilege grants (should show ONLY SELECT on mendeloop_bi.*)
 SHOW GRANTS FOR 'bi_reader'@'localhost';
 */
 
