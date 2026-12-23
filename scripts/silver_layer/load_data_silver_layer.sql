@@ -8,18 +8,39 @@ BEGIN
     DECLARE v_end_time DATETIME(6);
     DECLARE v_batch_start DATETIME(6);
     DECLARE v_batch_end DATETIME(6);
+    DECLARE v_err_no INT;
+    DECLARE v_err_msg VARCHAR(512);
+    DECLARE v_signal_msg VARCHAR(128);
 
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
+        GET STACKED DIAGNOSTICS CONDITION 1
+            v_err_no = MYSQL_ERRNO,
+            v_err_msg = MESSAGE_TEXT;
+        SET FOREIGN_KEY_CHECKS = 1;
+        SET v_signal_msg = LEFT(COALESCE(v_err_msg, 'Error occurred during loading Silver layer'), 128);
         SELECT '==========================================' AS log_msg;
         SELECT 'ERROR OCCURRED DURING LOADING SILVER LAYER' AS log_msg;
+        SELECT CONCAT('   - Error ', COALESCE(v_err_no, 0), ': ', COALESCE(v_err_msg, 'Unknown error')) AS log_msg;
         SELECT '==========================================' AS log_msg;
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = v_signal_msg;
     END;
 
     SET v_batch_start = NOW(6);
     SELECT '================================================' AS log_msg;
     SELECT 'Loading Silver Layer' AS log_msg;
     SELECT '================================================' AS log_msg;
+
+
+    -- Truncate all Silver tables up front (child-first order) with FK checks
+    -- temporarily disabled to avoid MySQL Error 1701 on parent tables.
+    SET FOREIGN_KEY_CHECKS = 0;
+    SELECT '>> Truncating Silver Tables (child-first order)' AS log_msg;
+    TRUNCATE TABLE silver_order_items;
+    TRUNCATE TABLE silver_sales_transaction;
+    TRUNCATE TABLE silver_customer_master;
+    TRUNCATE TABLE silver_product_catalog;
+    SET FOREIGN_KEY_CHECKS = 1;
 
     -- ========================================================================
     -- Table     : silver_product_catalog
@@ -31,9 +52,6 @@ BEGIN
     --             (ROW_NUMBER), and added the data_load_dt column.
     -- ========================================================================
     SET v_start_time = NOW(6);
-    SELECT '>> Truncating Table: silver_product_catalog' AS log_msg;
-    TRUNCATE TABLE silver_product_catalog;
-
     SELECT '>> Inserting Data Into: silver_product_catalog' AS log_msg;
     INSERT INTO silver_product_catalog (
         product_id,
@@ -94,9 +112,6 @@ BEGIN
     --             data_load_dt column.
     -- ========================================================================
     SET v_start_time = NOW(6);
-    SELECT '>> Truncating Table: silver_customer_master' AS log_msg;
-    TRUNCATE TABLE silver_customer_master;
-
     SELECT '>> Inserting Data Into: silver_customer_master' AS log_msg;
     INSERT INTO silver_customer_master (
         customer_id,
@@ -164,9 +179,6 @@ BEGIN
     --             dq_profit_status, and dq_loss_driver columns.
     -- ========================================================================
     SET v_start_time = NOW(6);
-    SELECT '>> Truncating Table: silver_sales_transaction' AS log_msg;
-    TRUNCATE TABLE silver_sales_transaction;
-
     SELECT '>> Inserting Data Into: silver_sales_transaction' AS log_msg;
     INSERT INTO silver_sales_transaction (
         order_id,
@@ -206,17 +218,21 @@ BEGIN
         quantity,
         gross_sales,
         discount_amount,
+        effective_discount_pct,
         tax_amount,
         shipping_cost,
         net_sales,
         product_cost,
         profit,
         profit_margin_percentage,
+        profit_ex_tax,
+        profit_margin_ex_tax_pct,
         customer_lifetime_value,
         is_repeat_customer,
         customer_order_count,
         dq_profit_status,
         dq_loss_driver,
+        is_order_reconciled,
         data_load_dt
     )
     WITH cleaned_sales_transaction AS (
@@ -275,17 +291,43 @@ BEGIN
         WHERE order_id IS NOT NULL
           AND TRIM(order_id) <> ''
     ),
+    oi_agg AS (
+        SELECT
+            TRIM(order_id) AS order_id,
+            SUM(CAST(COALESCE(quantity, 0) AS SIGNED)) AS oi_qty,
+            SUM(ROUND(COALESCE(net_sales, 0), 2)) AS oi_net_sales
+        FROM bronze_order_items
+        WHERE order_id IS NOT NULL
+          AND TRIM(order_id) <> ''
+        GROUP BY TRIM(order_id)
+    ),
     classified_sales AS (
         SELECT
-            *,
+            st.*,
+            ROUND(COALESCE(st.discount_amount / NULLIF(st.gross_sales, 0), 0), 6) AS effective_discount_pct,
+            ROUND(st.gross_sales - st.discount_amount - st.product_cost, 2) AS profit_ex_tax,
+            ROUND(
+                (st.gross_sales - st.discount_amount - st.product_cost)
+                / NULLIF(st.gross_sales - st.discount_amount, 0) * 100,
+                2
+            ) AS profit_margin_ex_tax_pct,
             CASE
-                WHEN ROUND(net_sales - product_cost - shipping_cost - tax_amount, 2) <> ROUND(profit, 2)
-                 AND ROUND(net_sales - product_cost - shipping_cost, 2) <> ROUND(profit, 2)
-                 AND ROUND(net_sales - product_cost, 2) <> ROUND(profit, 2)
+                WHEN oi.order_id IS NOT NULL
+                 AND st.quantity = oi.oi_qty
+                 AND ABS(st.net_sales - oi.oi_net_sales) <= 0.02
+                THEN 1
+                ELSE 0
+            END AS is_order_reconciled,
+            CASE
+                WHEN ROUND(st.net_sales - st.product_cost - st.shipping_cost - st.tax_amount, 2) <> ROUND(st.profit, 2)
+                 AND ROUND(st.net_sales - st.product_cost - st.shipping_cost, 2) <> ROUND(st.profit, 2)
+                 AND ROUND(st.net_sales - st.product_cost, 2) <> ROUND(st.profit, 2)
                 THEN 'FORMULA_ANOMALY'
                 ELSE 'VALID'
             END AS dq_profit_status
-        FROM cleaned_sales_transaction
+        FROM cleaned_sales_transaction st
+        LEFT JOIN oi_agg oi
+            ON st.order_id = oi.order_id
     ),
     final_sales AS (
         SELECT
@@ -339,18 +381,22 @@ BEGIN
         quantity,
         gross_sales,
         discount_amount,
+        effective_discount_pct,
         tax_amount,
         shipping_cost,
         net_sales,
         product_cost,
         profit,
         profit_margin_percentage,
+        profit_ex_tax,
+        profit_margin_ex_tax_pct,
         customer_lifetime_value,
         is_repeat_customer,
         customer_order_count,
         dq_profit_status,
         dq_loss_driver,
-        CURRENT_TIMESTAMP
+        is_order_reconciled,
+        CURRENT_TIMESTAMP AS data_load_dt
     FROM final_sales;
 
     SET v_end_time = NOW(6);
@@ -368,9 +414,6 @@ BEGIN
     --             dq_loss_driver columns.
     -- ========================================================================
     SET v_start_time = NOW(6);
-    SELECT '>> Truncating Table: silver_order_items' AS log_msg;
-    TRUNCATE TABLE silver_order_items;
-
     SELECT '>> Inserting Data Into: silver_order_items' AS log_msg;
     INSERT INTO silver_order_items (
         order_id,
@@ -386,8 +429,10 @@ BEGIN
         net_sales,
         product_cost,
         profit,
+        profit_ex_tax,
         dq_profit_status,
         dq_loss_driver,
+        is_order_reconciled,
         data_load_dt
     )
     WITH cleaned_order_items AS (
@@ -421,15 +466,19 @@ BEGIN
     ),
     classified_sales AS (
         SELECT
-            *,
+            oi.*,
+            ROUND(oi.gross_sales - oi.discount_amount - oi.product_cost, 2) AS profit_ex_tax,
+            COALESCE(st.is_order_reconciled, 0) AS is_order_reconciled,
             CASE
-                WHEN ROUND(net_sales - product_cost - shipping_cost - tax_amount, 2) <> ROUND(profit, 2)
-                 AND ROUND(net_sales - product_cost - shipping_cost, 2) <> ROUND(profit, 2)
-                 AND ROUND(net_sales - product_cost, 2) <> ROUND(profit, 2)
+                WHEN ROUND(oi.net_sales - oi.product_cost - oi.shipping_cost - oi.tax_amount, 2) <> ROUND(oi.profit, 2)
+                 AND ROUND(oi.net_sales - oi.product_cost - oi.shipping_cost, 2) <> ROUND(oi.profit, 2)
+                 AND ROUND(oi.net_sales - oi.product_cost, 2) <> ROUND(oi.profit, 2)
                 THEN 'FORMULA_ANOMALY'
                 ELSE 'VALID'
             END AS dq_profit_status
-        FROM cleaned_order_items
+        FROM cleaned_order_items oi
+        LEFT JOIN silver_sales_transaction st
+            ON oi.order_id = st.order_id
     ),
     final_sales AS (
         SELECT
@@ -459,8 +508,10 @@ BEGIN
         net_sales,
         product_cost,
         profit,
+        profit_ex_tax,
         dq_profit_status,
         dq_loss_driver,
+        is_order_reconciled,
         CURRENT_TIMESTAMP AS data_load_dt
     FROM final_sales;
 
