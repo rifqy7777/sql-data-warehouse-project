@@ -1,4 +1,135 @@
 -- ============================================================================
+-- STAGE 0: BRONZE PRE-AUDIT & STRUCTURAL FORENSICS (READ-ONLY)
+-- Description : Cross-table forensic baseline check executed prior to
+--               table-level audits (TABLE 1–4) in bronze layer.
+-- Purpose     : Establish dataset scale, key uniqueness, referential
+--               integrity, header-vs-order-count gaps, header-vs-item
+--               reconciliation collisions, operational status cross-tabs,
+--               and currency/FX assumptions before Silver transformation.
+-- Scope       :
+--   0A. Row counts across all 4 Bronze tables (expected total: 561,860).
+--   0B. Primary key duplicates and (order_id, product_id) split-item pairs.
+--   0C. Cross-table orphan foreign keys (trimmed join check).
+--   0D. Header/order-count gap (birthday paradox / missing header check).
+--   0E. Header vs SUM(order_items) reconciliation (matched orders only).
+--   0F. Cross-tab of order_status x payment_status x delivery_status.
+--   0G. Nominal unit_price and net_sales profiling by currency.
+-- ============================================================================
+
+-- 0A. Row count check across the 4 Bronze tables (expected total: 561,860)
+SELECT 'bronze_customer_master'   AS table_name, COUNT(*) AS row_cnt FROM bronze_customer_master
+UNION ALL
+SELECT 'bronze_product_catalog',               COUNT(*)            FROM bronze_product_catalog
+UNION ALL
+SELECT 'bronze_sales_transaction',             COUNT(*)            FROM bronze_sales_transaction
+UNION ALL
+SELECT 'bronze_order_items',                   COUNT(*)            FROM bronze_order_items;
+
+-- 0B. Primary key & composite key (order_id, product_id) duplicate check
+SELECT 'cust PK dupes' AS check_name, COUNT(*) - COUNT(DISTINCT customer_id) AS issue_cnt
+FROM bronze_customer_master
+UNION ALL
+SELECT 'prod PK dupes', COUNT(*) - COUNT(DISTINCT product_id)
+FROM bronze_product_catalog
+UNION ALL
+SELECT 'tx PK dupes', COUNT(*) - COUNT(DISTINCT order_id)
+FROM bronze_sales_transaction
+UNION ALL
+SELECT 'oi (order_id, product_id) dup pairs', COUNT(*)
+FROM (
+    SELECT order_id, product_id
+    FROM bronze_order_items
+    GROUP BY order_id, product_id
+    HAVING COUNT(*) > 1
+) d; -- Expected: 87 pairs (174 rows)
+
+-- 0C. Cross-table orphan foreign key check
+SELECT 'tx.customer_id orphan' AS check_name, COUNT(*) AS orphan_cnt
+FROM bronze_sales_transaction t
+LEFT JOIN bronze_customer_master c ON TRIM(t.customer_id) = TRIM(c.customer_id)
+WHERE c.customer_id IS NULL
+UNION ALL
+SELECT 'oi.order_id orphan', COUNT(*)
+FROM bronze_order_items o
+LEFT JOIN bronze_sales_transaction t ON TRIM(o.order_id) = TRIM(t.order_id)
+WHERE t.order_id IS NULL
+UNION ALL
+SELECT 'oi.product_id orphan', COUNT(*)
+FROM bronze_order_items o
+LEFT JOIN bronze_product_catalog p ON TRIM(o.product_id) = TRIM(p.product_id)
+WHERE p.product_id IS NULL;
+
+-- 0D. Birthday paradox / missing header check via SUM(customer_order_count)
+SELECT
+    SUM(cust_reported_cnt)                   AS reported_total_orders, -- Expected: 149,961
+    SUM(actual_cnt)                          AS actual_tx_orders,      -- Expected: 138,116
+    SUM(cust_reported_cnt) - SUM(actual_cnt) AS missing_header_gap,   -- Expected: 11,845
+    SUM(CASE WHEN cust_reported_cnt > actual_cnt THEN 1 ELSE 0 END) AS affected_customers -- 9,424
+FROM (
+    SELECT
+        customer_id,
+        MAX(CAST(NULLIF(TRIM(CAST(customer_order_count AS CHAR)), '') AS UNSIGNED)) AS cust_reported_cnt,
+        COUNT(*) AS actual_cnt
+    FROM bronze_sales_transaction
+    GROUP BY customer_id
+) s;
+
+-- 0E. Header vs SUM(order_items) reconciliation in Bronze (matched orders only)
+SELECT
+    CASE
+        WHEN CAST(NULLIF(TRIM(CAST(t.quantity AS CHAR)), '') AS SIGNED) = o.sum_qty
+         AND ABS(
+                CAST(NULLIF(TRIM(CAST(t.net_sales AS CHAR)), '') AS DECIMAL(14,2)) - o.sum_net
+            ) <= 0.02
+        THEN 'RECONCILED'
+        ELSE 'COLLISION_MISMATCH'
+    END AS recon_status,
+    COUNT(*) AS order_cnt,
+    ROUND(SUM(CAST(NULLIF(TRIM(CAST(t.gross_sales AS CHAR)), '') AS DECIMAL(14,2))), 2) AS sum_gross_tx,
+    ROUND(SUM(o.sum_gross), 2) AS sum_gross_oi,
+    ROUND(SUM(o.sum_gross - CAST(NULLIF(TRIM(CAST(t.gross_sales AS CHAR)), '') AS DECIMAL(14,2))), 2) AS diff_gross_oi_minus_tx,
+    ROUND(SUM(o.sum_prof - CAST(NULLIF(TRIM(CAST(t.profit AS CHAR)), '') AS DECIMAL(14,2))), 2) AS diff_profit_oi_minus_tx
+FROM bronze_sales_transaction t
+JOIN (
+    SELECT
+        order_id,
+        SUM(CAST(NULLIF(TRIM(CAST(quantity AS CHAR)), '') AS SIGNED)) AS sum_qty,
+        SUM(CAST(NULLIF(TRIM(CAST(gross_sales AS CHAR)), '') AS DECIMAL(14,2))) AS sum_gross,
+        SUM(CAST(NULLIF(TRIM(CAST(net_sales AS CHAR)), '') AS DECIMAL(14,2))) AS sum_net,
+        SUM(CAST(NULLIF(TRIM(CAST(profit AS CHAR)), '') AS DECIMAL(14,2))) AS sum_prof
+    FROM bronze_order_items
+    GROUP BY order_id
+) o ON TRIM(t.order_id) = TRIM(o.order_id)
+GROUP BY recon_status;
+-- Expected: RECONCILED = 126,890 ($0.00 diff) | COLLISION_MISMATCH = 11,226 (+$16.38M gross)
+
+-- 0F. Cross-tab of order_status x payment_status x delivery_status
+SELECT
+    order_status,
+    payment_status,
+    delivery_status,
+    COUNT(*) AS order_cnt,
+    SUM(CASE WHEN NULLIF(TRIM(CAST(delivery_days AS CHAR)), '') IS NULL THEN 1 ELSE 0 END) AS null_delivery_days,
+    SUM(CASE WHEN NULLIF(TRIM(CAST(return_status AS CHAR)), '') IS NOT NULL THEN 1 ELSE 0 END) AS has_return_status
+FROM bronze_sales_transaction
+GROUP BY order_status, payment_status, delivery_status
+ORDER BY order_status, payment_status, delivery_status;
+
+-- 0G. Nominal unit_price and net_sales profiling by currency (synthetic FX verification)
+SELECT
+    t.currency,
+    COUNT(*) AS item_rows,
+    ROUND(AVG(CAST(NULLIF(TRIM(CAST(o.unit_price AS CHAR)), '') AS DECIMAL(12,2))), 2) AS avg_unit_price,
+    ROUND(AVG(CAST(NULLIF(TRIM(CAST(o.net_sales AS CHAR)), '') AS DECIMAL(12,2))), 2) AS avg_line_net_sales
+FROM bronze_order_items o
+JOIN bronze_sales_transaction t ON TRIM(o.order_id) = TRIM(t.order_id)
+GROUP BY t.currency
+ORDER BY item_rows DESC;
+
+
+
+
+-- ============================================================================
 -- TABLE 1: BRONZE_CUSTOMER_MASTER (DATA QUALITY CHECK)
 -- Description : Initial data quality audit on the customer master table.
 -- Purpose     : Check primary key uniqueness, NULL/empty values, leading/trailing
