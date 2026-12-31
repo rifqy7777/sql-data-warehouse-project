@@ -428,3 +428,219 @@ FROM bucketed_items
 GROUP BY year_quarter_label, disc_bucket
 ORDER BY year_quarter_label, disc_bucket;
 
+WITH base_items AS (
+    SELECT
+        fi.order_id,
+        fi.quantity,
+        fi.discount_amount,
+        fi.gross_sales,
+        fi.shipping_cost,
+        fi.profit_ex_tax,
+        dp.product_category,
+        dp.product_subcategory
+    FROM vw_fact_order_items_reconciled AS fi
+    INNER JOIN vw_dim_product AS dp
+        ON fi.product_key = dp.product_key
+    WHERE fi.is_order_reconciled = 1
+      AND fi.is_completed = 1
+      AND fi.dq_profit_status = 'VALID'
+),
+subcat_metrics AS (
+    SELECT
+        product_category,
+        product_subcategory,
+        COUNT(*) AS total_line_items,
+        COUNT(DISTINCT order_id) AS unique_orders,
+        SUM(quantity) AS total_units_sold,
+        SUM(CASE WHEN profit_ex_tax < 0 THEN 1 ELSE 0 END) AS loss_line_items,
+        ROUND(
+            SUM(CASE WHEN profit_ex_tax < 0 THEN 1 ELSE 0 END) * 100.0
+            / NULLIF(COUNT(*), 0),
+            2
+        ) AS loss_rate_item_pct,
+        ROUND(
+            SUM(CASE WHEN profit_ex_tax < 0 THEN quantity ELSE 0 END) * 100.0
+            / NULLIF(SUM(quantity), 0),
+            2
+        ) AS loss_rate_unit_pct,
+        ROUND(
+            SUM(discount_amount) * 100.0 / NULLIF(SUM(gross_sales), 0),
+            2
+        ) AS weighted_discount_pct,
+        ROUND(SUM(gross_sales - discount_amount), 2) AS net_sales_ex_tax,
+        ROUND(SUM(shipping_cost), 2) AS total_shipping_cost,
+        ROUND(SUM(profit_ex_tax), 2) AS total_profit_ex_tax,
+        ROUND(
+            SUM(profit_ex_tax) * 100.0
+            / NULLIF(SUM(gross_sales - discount_amount), 0),
+            2
+        ) AS profit_margin_ex_tax_pct,
+        ROUND(
+            SUM(CASE WHEN profit_ex_tax < 0 THEN profit_ex_tax ELSE 0 END),
+            2
+        ) AS gross_loss_value
+    FROM base_items
+    GROUP BY product_category, product_subcategory
+),
+ranked_subcats AS (
+    SELECT
+        sm.*,
+        ROW_NUMBER() OVER (ORDER BY sm.total_units_sold) AS vol_rn,
+        ROW_NUMBER() OVER (ORDER BY sm.loss_rate_item_pct) AS loss_rn,
+        COUNT(*) OVER () AS cnt
+    FROM subcat_metrics AS sm
+),
+median_cutoffs AS (
+    SELECT
+        ROUND(
+            AVG(
+                CASE
+                    WHEN vol_rn IN (FLOOR((cnt + 1) / 2), CEIL((cnt + 1) / 2))
+                    THEN total_units_sold
+                END
+            ),
+            2
+        ) AS median_units_sold,
+        ROUND(
+            AVG(
+                CASE
+                    WHEN loss_rn IN (FLOOR((cnt + 1) / 2), CEIL((cnt + 1) / 2))
+                    THEN loss_rate_item_pct
+                END
+            ),
+            2
+        ) AS median_loss_rate_pct
+    FROM ranked_subcats
+)
+SELECT
+    r.product_category,
+    r.product_subcategory,
+    r.total_line_items,
+    r.unique_orders,
+    r.total_units_sold,
+    r.loss_line_items,
+    r.loss_rate_item_pct,
+    r.loss_rate_unit_pct,
+    r.weighted_discount_pct,
+    r.net_sales_ex_tax,
+    r.total_shipping_cost,
+    r.total_profit_ex_tax,
+    r.profit_margin_ex_tax_pct,
+    r.gross_loss_value,
+    ROUND(
+        r.gross_loss_value * 100.0
+        / NULLIF(SUM(r.gross_loss_value) OVER (), 0),
+        2
+    ) AS share_of_total_loss_pct,
+    mc.median_units_sold,
+    mc.median_loss_rate_pct,
+    CASE
+        WHEN r.total_units_sold >= mc.median_units_sold
+             AND r.loss_rate_item_pct >= mc.median_loss_rate_pct
+            THEN 'Quad 1: High Vol - High Loss (Priority)'
+        WHEN r.total_units_sold < mc.median_units_sold
+             AND r.loss_rate_item_pct >= mc.median_loss_rate_pct
+            THEN 'Quad 2: Low Vol - High Loss (Niche Leak)'
+        WHEN r.total_units_sold >= mc.median_units_sold
+             AND r.loss_rate_item_pct < mc.median_loss_rate_pct
+            THEN 'Quad 3: High Vol - Low Loss (Core Engine)'
+        ELSE 'Quad 4: Low Vol - Low Loss (Monitor)'
+    END AS quadrant_label
+FROM ranked_subcats AS r
+CROSS JOIN median_cutoffs AS mc
+ORDER BY
+    quadrant_label,
+    r.gross_loss_value ASC;
+
+
+WITH base_items AS (
+    SELECT
+        dp.product_category,
+        dp.product_subcategory,
+        fi.quantity,
+        fi.gross_sales,
+        fi.discount_amount,
+        fi.profit_ex_tax,
+        fi.discount_amount / NULLIF(fi.gross_sales, 0) AS effective_disc_pct
+    FROM vw_fact_order_items_reconciled AS fi
+    INNER JOIN vw_dim_product AS dp
+        ON fi.product_key = dp.product_key
+    WHERE fi.is_order_reconciled = 1
+      AND fi.is_completed = 1
+      AND fi.dq_profit_status = 'VALID'
+      AND fi.gross_sales > 0
+      -- Opsional: aktifkan setelah dapat daftar subkategori Quad 1 dari Query 2
+      -- AND dp.product_subcategory IN ('Subkategori_A', 'Subkategori_B')
+),
+bucketed_items AS (
+    SELECT
+        product_category,
+        product_subcategory,
+        quantity,
+        gross_sales,
+        discount_amount,
+        profit_ex_tax,
+        effective_disc_pct,
+        CASE
+            WHEN discount_amount IS NULL OR discount_amount <= 0 THEN 1
+            WHEN effective_disc_pct <= 0.10 THEN 2
+            WHEN effective_disc_pct <= 0.20 THEN 3
+            WHEN effective_disc_pct <= 0.30 THEN 4
+            WHEN effective_disc_pct <= 0.40 THEN 5
+            WHEN effective_disc_pct <= 0.50 THEN 6
+            ELSE 7
+        END AS bucket_order,
+        CASE
+            WHEN discount_amount IS NULL OR discount_amount <= 0 THEN '0% (No Discount)'
+            WHEN effective_disc_pct <= 0.10 THEN '>0% - 10%'
+            WHEN effective_disc_pct <= 0.20 THEN '>10% - 20%'
+            WHEN effective_disc_pct <= 0.30 THEN '>20% - 30%'
+            WHEN effective_disc_pct <= 0.40 THEN '>30% - 40%'
+            WHEN effective_disc_pct <= 0.50 THEN '>40% - 50%'
+            ELSE '>50%'
+        END AS disc_bucket
+    FROM base_items
+)
+SELECT
+    product_category,
+    product_subcategory,
+    bucket_order,
+    disc_bucket,
+    COUNT(*) AS total_line_items,
+    SUM(quantity) AS total_units_sold,
+    SUM(CASE WHEN profit_ex_tax < 0 THEN 1 ELSE 0 END) AS loss_line_items,
+    ROUND(
+        SUM(CASE WHEN profit_ex_tax < 0 THEN 1 ELSE 0 END) * 100.0
+        / NULLIF(COUNT(*), 0),
+        2
+    ) AS loss_rate_item_pct,
+    ROUND(
+        SUM(CASE WHEN profit_ex_tax < 0 THEN quantity ELSE 0 END) * 100.0
+        / NULLIF(SUM(quantity), 0),
+        2
+    ) AS loss_rate_unit_pct,
+    ROUND(SUM(profit_ex_tax), 2) AS total_profit_ex_tax,
+    ROUND(SUM(profit_ex_tax) / NULLIF(SUM(quantity), 0), 2) AS avg_profit_ex_tax_per_unit,
+    ROUND(
+        SUM(profit_ex_tax) * 100.0
+        / NULLIF(SUM(gross_sales - discount_amount), 0),
+        2
+    ) AS profit_margin_ex_tax_pct,
+    ROUND(
+        SUM(CASE WHEN profit_ex_tax < 0 THEN profit_ex_tax ELSE 0 END),
+        2
+    ) AS gross_loss_value
+FROM bucketed_items
+GROUP BY
+    product_category,
+    product_subcategory,
+    bucket_order,
+    disc_bucket
+ORDER BY
+    product_category,
+    product_subcategory,
+    bucket_order;
+
+
+
+
